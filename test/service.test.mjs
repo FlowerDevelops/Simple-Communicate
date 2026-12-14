@@ -13,6 +13,7 @@ import {
   normalizeChannelName,
   parseColor,
   sameSlashCommandSet,
+  sanitizeChannelName,
   sessionChannelName,
   truncate,
 } from "../src/service.ts"
@@ -228,6 +229,20 @@ test("sessionChannelName slugifies session ids for Discord", () => {
   assert.equal(sessionChannelName("ses_ABC-123_x"), "ai-ses-abc-123-x")
   assert.equal(sessionChannelName("!!!"), "ai-session")
   assert.ok(sessionChannelName("s".repeat(500)).length <= 100)
+})
+
+test("sanitizeChannelName makes activity/project text Discord-safe", () => {
+  assert.equal(
+    sanitizeChannelName("Simple Communicate — Answering Discord Feedback!"),
+    "simple-communicate-answering-discord-feedback",
+  )
+  assert.equal(sanitizeChannelName("##My Project: Doing_X  Now"), "my-project-doing-x-now")
+  assert.equal(sanitizeChannelName("  already-fine-123  "), "already-fine-123")
+  assert.equal(sanitizeChannelName("!!!"), "")
+  assert.equal(sanitizeChannelName(""), "")
+  const long = sanitizeChannelName("word ".repeat(60))
+  assert.ok(long.length <= 100)
+  assert.ok(!long.endsWith("-"))
 })
 
 test("promptSessionForItem asks the current session, once, and never creates a channel", async () => {

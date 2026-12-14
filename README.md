@@ -29,6 +29,8 @@ Tools are registered in the `discord` namespace:
 | `discord_edit_message` / `discord_delete_message` | Fix or remove the bot's own messages |
 | `discord_react` / `discord_pin_message` | Emoji reactions, pin/unpin |
 | `discord_create_thread` | Start a thread for a side discussion |
+| `discord_create_private_channel` | Create/reuse a private project channel (e.g. `<project>-ai-comms`) |
+| `discord_rename_channel` | Rename a channel (default: this session's) to `<project>-<current activity>`, optional topic; updates the session registry (Discord allows 2 renames/10 min/channel) |
 | `discord_list_feedback` | List queued `/ask` + `/feedback` submissions (peek; counts included) |
 | `discord_wait_for_feedback` | Block until the next queued submission arrives, then claim it |
 | `discord_claim_feedback` | Claim an item (`queued → in_progress`) before working on it |

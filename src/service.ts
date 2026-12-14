@@ -147,6 +147,22 @@ export function sessionChannelName(sessionID: string): string {
   return `ai-${slug || "session"}`
 }
 
+/**
+ * Turn free-form text into a Discord-safe channel name: lowercase, every run
+ * of non-[a-z0-9] characters (spaces, #, punctuation) collapses to one
+ * hyphen, leading/trailing hyphens trimmed, capped at Discord's 100 chars.
+ * Returns "" when nothing usable remains. Pure (unit-tested).
+ */
+export function sanitizeChannelName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 100)
+    .replace(/-+$/g, "")
+}
+
 const FEEDBACK_STATUS_LABELS: Record<string, string> = {
   queued: "📥 Queued for the AI",
   in_progress: "🔧 With the AI — being worked on",
@@ -2036,6 +2052,90 @@ export class DiscordCommunicateService {
     }
     const thread = await threads.create({ name, autoArchiveDuration: archive as 60 | 1440 | 4320 | 10080, type: ChannelType.PublicThread })
     return { id: thread.id, name: thread.name, url: (thread as ThreadChannel).url }
+  }
+
+  /**
+   * Rename a text channel — by default this session's own channel — e.g. to
+   * reflect what the AI is currently doing and on which project, instead of
+   * the opaque auto-generated `ai-<session>` name. The name is sanitized to
+   * Discord rules (lowercase, hyphens, ≤100 chars). If the channel is a
+   * registered session channel, the registry name is updated to match so
+   * reuse/adoption stays consistent. Optionally also sets the topic.
+   * Note Discord rate-limits channel renames (2 per 10 minutes per channel).
+   */
+  async renameChannel(input: {
+    name: string
+    channelId?: string
+    topic?: string
+  }): Promise<{
+    id: string
+    channelId: string
+    name: string
+    previousName?: string
+    unchanged?: boolean
+    topicSet?: boolean
+    sessionChannel: boolean
+    guildId?: string
+    url?: string
+  }> {
+    const newName = sanitizeChannelName(input.name ?? "")
+    if (!newName) {
+      throw new Error("Channel name is empty after sanitizing (use letters/digits; spaces become hyphens).")
+    }
+    const channel = await this.resolveChannel(input.channelId)
+    const renameable = channel as unknown as {
+      id: string
+      name?: string
+      guildId?: string | null
+      url?: string
+      setName?: (name: string) => Promise<unknown>
+      setTopic?: (topic: string | null) => Promise<unknown>
+    }
+    if (typeof renameable.setName !== "function") {
+      throw new Error(`Channel ${channel.id} cannot be renamed (DMs and some channel types have no name to set).`)
+    }
+    const previousName = renameable.name
+    const registered = this.sessionChannels.findByChannelId(channel.id)
+    let unchanged = false
+    if (previousName === newName) {
+      unchanged = true
+    } else {
+      try {
+        await renameable.setName(newName)
+      } catch (error) {
+        let message = sanitizeError(error, this.config.token)
+        if (/missing permissions|missing access|403/i.test(message)) {
+          message +=
+            " The bot likely needs the Manage Channels permission for this channel/server — re-invite it with the README permissions or grant its role Manage Channels."
+        } else if (/rate.?limit|429/i.test(message)) {
+          message += " Discord allows only 2 channel renames per 10 minutes per channel — wait and retry."
+        }
+        throw new Error(`Could not rename channel ${channel.id} to "${newName}". (${message})`)
+      }
+      if (registered) {
+        this.sessionChannels.set({ ...registered, name: newName })
+      }
+    }
+    let topicSet = false
+    if (input.topic !== undefined && typeof renameable.setTopic === "function") {
+      try {
+        await renameable.setTopic(truncate(input.topic, 1024) || null)
+        topicSet = true
+      } catch {
+        /* topic is best-effort; the rename itself already succeeded */
+      }
+    }
+    return {
+      id: channel.id,
+      channelId: channel.id,
+      name: newName,
+      ...(previousName ? { previousName } : {}),
+      ...(unchanged ? { unchanged: true } : {}),
+      ...(topicSet ? { topicSet: true } : {}),
+      sessionChannel: Boolean(registered),
+      guildId: renameable.guildId ?? registered?.guildId,
+      url: renameable.url,
+    }
   }
 
   /**

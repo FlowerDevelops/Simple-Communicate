@@ -750,6 +750,29 @@ export default Plugin.define({
             context,
           ),
       },
+      {
+        name: "rename_channel",
+        description:
+          "Rename a Discord text channel — by default THIS session's own channel — to reflect what you are currently doing and on which project (e.g. 'simple-communicate-answering-discord-feedback'), instead of the opaque auto-generated ai-<session> name. The name is sanitized to Discord rules (lowercase, spaces/punctuation become hyphens, max 100 chars); the session-channel registry is updated to match. Optionally also set topic. Discord limits renames to 2 per 10 minutes per channel.",
+        input: schema(
+          {
+            name: str("New channel name (e.g. '<project>-<activity>'). Sanitized to lowercase hyphens."),
+            channel_id: channelProp,
+            topic: str("Optional new channel topic describing current activity/project."),
+          },
+          ["name"],
+        ),
+        execute: async (input: AnyRecord, context) =>
+          run(
+            () =>
+              service.renameChannel({
+                name: String(input.name ?? ""),
+                channelId: input.channel_id ? String(input.channel_id) : undefined,
+                topic: input.topic !== undefined ? String(input.topic) : undefined,
+              }),
+            context,
+          ),
+      },
     ]
 
     await ctx.tool.transform((editor) => {
