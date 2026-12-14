@@ -19,12 +19,12 @@ import { dirname } from "node:path"
  * without a bot connection, and the store is injectable (file or memory).
  */
 
-export type FeedbackKind = "question" | "bug" | "idea" | "praise" | "other"
+export type FeedbackKind = "question" | "bug" | "idea" | "praise" | "other" | "chat"
 export type FeedbackStatus = "queued" | "in_progress" | "answered" | "resolved" | "dismissed"
 /** `pending` = queued + in_progress + answered; `all` = everything kept. */
 export type FeedbackStatusFilter = FeedbackStatus | "pending" | "all"
 
-export const FEEDBACK_KINDS: readonly FeedbackKind[] = ["question", "bug", "idea", "praise", "other"]
+export const FEEDBACK_KINDS: readonly FeedbackKind[] = ["question", "bug", "idea", "praise", "other", "chat"]
 export const FEEDBACK_STATUSES: readonly FeedbackStatus[] = ["queued", "in_progress", "answered", "resolved", "dismissed"]
 export const MAX_FEEDBACK_TEXT = 1000
 export const DEFAULT_MAX_QUEUE_ITEMS = 1000
@@ -32,9 +32,16 @@ export const DEFAULT_MAX_PENDING_ITEMS = 100
 
 export interface FeedbackEvent {
   at: number
-  action: "queued" | "claimed" | "answered" | "resolved" | "dismissed" | "message_attached"
+  action: "queued" | "claimed" | "answered" | "resolved" | "dismissed" | "message_attached" | "prompted"
   actor: string
   note?: string
+}
+
+/** True when this item was already delivered to the given OpenCode session as a prompt. */
+export function promptedSessionIds(item: FeedbackItem): string[] {
+  return item.events
+    .filter((e) => e.action === "prompted" && e.actor.startsWith("session:"))
+    .map((e) => e.actor.slice("session:".length))
 }
 
 export interface FeedbackAnswer {
@@ -359,6 +366,16 @@ export class FeedbackQueue {
       .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id)[0]
     if (!next) throw new Error("No queued feedback/question items match — the queue has nothing new for the AI.")
     return clone(this.markClaimed(next))
+  }
+
+  /** Record that this item was prompted into an OpenCode session (prevents duplicate prompts to that session). */
+  markPrompted(id: number | string, sessionID: string): FeedbackItem {
+    const item = this.findMutable(id)
+    const at = this.now()
+    item.updatedAt = at
+    item.events.push({ at, action: "prompted", actor: `session:${sessionID}` })
+    this.persist()
+    return clone(item)
   }
 
   /** Record the AI's answer. Delivery to Discord happens in the service BEFORE this is called. */

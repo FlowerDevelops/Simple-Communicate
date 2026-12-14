@@ -10,6 +10,7 @@ import {
   formatAge,
   normalizeFeedbackKind,
   parseFeedbackId,
+  promptedSessionIds,
 } from "../src/feedback.ts"
 
 function queueWith(opts = {}, store = createMemoryFeedbackStore()) {
@@ -208,6 +209,16 @@ test("attachSourceMessage records the ack message for later reply targeting", ()
   assert.equal(item.sourceMessageId, "m123")
   assert.equal(item.sourceMessageUrl, "https://discord.example/m123")
   assert.equal(item.status, "queued")
+})
+
+test("markPrompted records which session was asked, without changing status", () => {
+  const { queue } = queueWith()
+  queue.enqueue(sample())
+  const item = queue.markPrompted(1, "ses_a")
+  assert.equal(item.status, "queued")
+  assert.deepEqual(promptedSessionIds(item), ["ses_a"])
+  queue.markPrompted(1, "ses_b")
+  assert.deepEqual(promptedSessionIds(queue.get(1)), ["ses_a", "ses_b"])
 })
 
 test("formatAge renders human ages", () => {

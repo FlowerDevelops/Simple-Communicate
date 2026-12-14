@@ -23,6 +23,8 @@ export interface FileConfig {
   pingUserId?: string
   allowUserIds?: string[]
   queueFile?: string
+  guildId?: string
+  sessionChannelsFile?: string
   slashCommandScope?: SlashCommandScope
   slashCommandsEnabled?: boolean
 }
@@ -42,6 +44,10 @@ export interface ResolvedConfig {
   allowUserIds: string[]
   /** Where queued Discord feedback/questions are persisted (same config dir as the token; 0600). */
   queueFile: string
+  /** Guild session channels are created in. Unset: the default channel's guild, else the bot's only guild. */
+  guildId: string | undefined
+  /** Where session→channel mappings persist (default sessions.json next to queue.json). */
+  sessionChannelsFile: string
   /** guild = register per-guild (instant, default); global = once everywhere (~1h to propagate); both = register both ways. */
   slashCommandScope: SlashCommandScope
   /** Register/handle the /ask + /feedback slash commands at all (default true). */
@@ -112,6 +118,8 @@ function readFileConfig(path: string): FileConfig {
       pingUserId: asString(obj.pingUserId),
       allowUserIds: asStringList(obj.allowUserIds),
       queueFile: asString(obj.queueFile),
+      guildId: asString(obj.guildId),
+      sessionChannelsFile: asString(obj.sessionChannelsFile),
       slashCommandScope: normalizeSlashScope(obj.slashCommandScope),
       slashCommandsEnabled: asBool(obj.slashCommandsEnabled),
     }
@@ -198,6 +206,14 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     env.SIMPLE_COMMUNICATE_QUEUE_FILE?.trim() || asString(options.queueFile) || fileConfig.queueFile || join(configHome, "queue.json"),
     home,
   )
+  const guildId = asString(options.guildId) || asString(env.SIMPLE_COMMUNICATE_GUILD_ID) || fileConfig.guildId
+  const sessionChannelsFile = expandHome(
+    env.SIMPLE_COMMUNICATE_SESSION_CHANNELS_FILE?.trim() ||
+      asString(options.sessionChannelsFile) ||
+      fileConfig.sessionChannelsFile ||
+      join(configHome, "sessions.json"),
+    home,
+  )
   const slashCommandScope =
     normalizeSlashScope(options.slashCommandScope) ||
     normalizeSlashScope(env.SIMPLE_COMMUNICATE_SLASH_SCOPE) ||
@@ -220,6 +236,8 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     pingUserId,
     allowUserIds,
     queueFile,
+    guildId,
+    sessionChannelsFile,
     slashCommandScope,
     slashCommandsEnabled,
     hasToken: Boolean(token),
@@ -244,6 +262,8 @@ function readFileConfigWith(
           pingUserId: asString(obj.pingUserId),
           allowUserIds: asStringList(obj.allowUserIds),
           queueFile: asString(obj.queueFile),
+          guildId: asString(obj.guildId),
+          sessionChannelsFile: asString(obj.sessionChannelsFile),
           slashCommandScope: normalizeSlashScope(obj.slashCommandScope),
           slashCommandsEnabled: asBool(obj.slashCommandsEnabled),
         }

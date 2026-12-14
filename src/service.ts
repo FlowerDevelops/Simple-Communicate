@@ -12,6 +12,7 @@ import {
   Events,
   GatewayIntentBits,
   Partials,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   StringSelectMenuBuilder,
   ChannelType,
@@ -39,8 +40,11 @@ import {
   isTerminalStatus,
   normalizeFeedbackKind,
   parseFeedbackId,
+  promptedSessionIds,
 } from "./feedback.ts"
 import type { EnqueueFeedbackInput, FeedbackItem, FeedbackKind, FeedbackStatusFilter } from "./feedback.ts"
+import { SessionChannelRegistry } from "./session-channels.ts"
+import type { SessionChannelInfo } from "./session-channels.ts"
 
 export const DISCORD_MESSAGE_LIMIT = 2000
 export const DEFAULT_TIMEOUT_SECONDS = 300
@@ -134,6 +138,13 @@ export const FEEDBACK_KIND_LABELS: Record<FeedbackKind, string> = {
   idea: "Idea",
   praise: "Praise",
   other: "Feedback",
+  chat: "Chat message",
+}
+
+/** Discord-safe channel name for a session (`ai-<session-id-slug>`). Pure (unit-tested). */
+export function sessionChannelName(sessionID: string): string {
+  const slug = sessionID.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 90)
+  return `ai-${slug || "session"}`
 }
 
 const FEEDBACK_STATUS_LABELS: Record<string, string> = {
@@ -225,6 +236,41 @@ export function sameSlashCommandSet(existing: unknown[], desired: unknown[]): bo
   const a = norm(existing)
   const b = norm(desired)
   return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
+/** Host hooks (bound by the plugin entry point) that let slash submissions actually ASK the current AI session. */
+export interface SessionHostBinding {
+  /** Normalise any session id to its root session (subagent sessions prompt their parent instead). */
+  resolveRootSessionID?: (sessionID: string) => Promise<string>
+  /** Deliver `text` to a session as a queued prompt (starts/resumes its turn). Throwing = delivery failed. */
+  promptSession?: (request: { sessionID: string; text: string }) => Promise<void>
+}
+
+/** The prompt delivered into the AI session for one queued submission. Pure (unit-tested). */
+export function buildSessionPromptText(item: FeedbackItem): string {
+  const label = FEEDBACK_KIND_LABELS[item.kind] ?? "Feedback"
+  const via = item.kind === "question" ? "/ask" : item.kind === "chat" ? "chat in the session channel" : "/feedback"
+  return [
+    `[Discord feedback queue] ${item.authorName} submitted a ${label.toLowerCase()} via ${via} (#${item.id}):`,
+    "",
+    `"${item.text}"`,
+    "",
+    `Please handle #${item.id} now: claim it with discord_claim_feedback, do the work, then reply in Discord with discord_answer_feedback ${item.id} "…" so the answer posts back where it was asked. If #${item.id} is already answered or resolved (discord_get_feedback), do nothing for it.`,
+  ].join("\n")
+}
+
+/** One summary prompt for several already-queued items (flushed when a session becomes current). */
+export function buildSessionPromptSummaryText(items: FeedbackItem[]): string {
+  const lines = items.map(
+    (i) => `- #${i.id} ${FEEDBACK_KIND_LABELS[i.kind] ?? i.kind} from ${i.authorName}: "${truncate(i.text.replace(/\n/g, " "), 120)}"`,
+  )
+  return [
+    `[Discord feedback queue] ${items.length} queued submission(s) are waiting for the AI:`,
+    "",
+    ...lines,
+    "",
+    "Please work through them: claim each with discord_claim_feedback, then answer with discord_answer_feedback <id> \"…\" so replies post back in Discord. Skip anything already answered/resolved (discord_get_feedback).",
+  ].join("\n")
 }
 
 /** The messages answer_feedback sends for an item: header + chunked answer + a close-the-loop footer. */
@@ -339,11 +385,21 @@ export class DiscordCommunicateService {
   readonly config: ResolvedConfig
   /** Persistent queue of Discord-submitted feedback/questions (survives restarts; see feedback.ts). */
   readonly feedback: FeedbackQueue
+  /** Persistent sessionID → Discord channel registry (one channel per root session). */
+  readonly sessionChannels: SessionChannelRegistry
   private client: Client | null = null
   private connectPromise: Promise<Client> | null = null
   private buffer: BufferedMessage[] = []
   private waiters = new Set<Waiter>()
   private destroyed = false
+  private sessionHost: SessionHostBinding | undefined
+  private rootSessionCache = new Map<string, string>()
+  /** Root session that most recently called a tool — the "current session" slash submissions prompt. */
+  private activeSessionID: string | undefined
+  private activeFeedbackWaits = 0
+  private sessionChannelInFlight = new Map<string, Promise<{ channel: SessionChannelInfo | null; created: boolean; error?: string }>>()
+  private sessionChannelAttempts = new Map<string, number>()
+  private lastSessionChannelError: string | undefined
 
   constructor(config: ResolvedConfig) {
     this.config = config
@@ -354,6 +410,14 @@ export class DiscordCommunicateService {
     })
     if (this.feedback.loadError) {
       console.error(`[simple-communicate] Feedback queue: ${this.feedback.loadError} (${config.queueFile})`)
+    }
+    this.sessionChannels = new SessionChannelRegistry(createFileFeedbackStore(config.sessionChannelsFile), {
+      onPersistError: (error) => {
+        console.error(`[simple-communicate] Could not persist session channels to ${config.sessionChannelsFile}: ${sanitizeError(error, config.token)}`)
+      },
+    })
+    if (this.sessionChannels.loadError) {
+      console.error(`[simple-communicate] Session channels: ${this.sessionChannels.loadError} (${config.sessionChannelsFile})`)
     }
   }
 
@@ -477,13 +541,45 @@ export class DiscordCommunicateService {
     if (this.buffer.length > MAX_BUFFERED_MESSAGES) {
       this.buffer.splice(0, this.buffer.length - MAX_BUFFERED_MESSAGES)
     }
+    let consumedByWaiter = false
     for (const waiter of [...this.waiters]) {
       if (waiter.predicate(msg)) {
+        consumedByWaiter = true
         this.waiters.delete(waiter)
         clearTimeout(waiter.timer)
         waiter.onAbort?.()
         waiter.resolve(msg)
       }
+    }
+    this.relaySessionChannelMessage(msg, consumedByWaiter)
+  }
+
+  /**
+   * Relay plain chat from a session channel to its AI session: queue it as a
+   * `chat` item and prompt that session. Skipped when a waiting ask/wait tool
+   * already consumed the message (it receives the text as its tool result — no
+   * double delivery), for bots, strangers, and non-session channels.
+   */
+  private relaySessionChannelMessage(msg: BufferedMessage, consumedByWaiter: boolean): void {
+    try {
+      if (consumedByWaiter || msg.isBot || !msg.content.trim()) return
+      if (!authorAllowed(msg.authorId, false, this.config.allowUserIds)) return
+      const info = this.sessionChannels.findByChannelId(msg.channelId)
+      if (!info) return
+      const item = this.feedback.enqueue({
+        kind: "chat",
+        text: truncate(msg.content, 1000),
+        authorId: msg.authorId,
+        authorName: msg.authorName,
+        channelId: msg.channelId,
+        guildId: info.guildId,
+        sourceMessageId: msg.id,
+        sourceMessageUrl: msg.url,
+        isPrivate: false,
+      })
+      void this.promptSessionForItem(item, { sessionID: info.sessionID, skipMessageWaiterCheck: true })
+    } catch (error) {
+      console.error(`[simple-communicate] Could not relay a session-channel message: ${sanitizeError(error, this.config.token)}`)
     }
   }
 
@@ -549,10 +645,23 @@ export class DiscordCommunicateService {
 
   // -- channel resolution -----------------------------------------------------
 
-  private async resolveChannel(channelId?: string): Promise<AnyTextChannel> {
+  private async resolveChannel(channelId?: string, opts: { sessionFallback?: boolean } = {}): Promise<AnyTextChannel> {
     const client = await this.connect()
     const wanted = channelId?.trim()
     if (wanted) return this.fetchTextChannel(client, wanted)
+
+    // The current session's channel outranks the configured default: the AI asks
+    // and answers there, and chat replies there relay straight back to it.
+    if (opts.sessionFallback !== false && this.activeSessionID) {
+      const info = this.sessionChannels.get(this.activeSessionID)
+      if (info) {
+        try {
+          return await this.fetchTextChannel(client, info.channelId)
+        } catch {
+          /* channel deleted/unavailable — fall through to the configured default */
+        }
+      }
+    }
 
     if (this.config.defaultChannelId) {
       return this.fetchTextChannel(client, this.config.defaultChannelId)
@@ -622,8 +731,17 @@ export class DiscordCommunicateService {
       defaultChannelName: this.config.defaultChannelName ?? null,
       pingUserConfigured: Boolean(this.config.pingUserId),
       allowUserIds: this.config.allowUserIds,
+      sessionChannel: this.activeSessionID
+        ? {
+            sessionID: this.activeSessionID,
+            ...(this.sessionChannels.get(this.activeSessionID) ?? {}),
+            ...(this.sessionChannels.get(this.activeSessionID) ? {} : { error: this.lastSessionChannelError ?? null }),
+          }
+        : null,
+      sessionChannelsTotal: this.sessionChannels.list().length,
       feedback: {
         ...this.feedback.counts(),
+        currentSessionId: this.activeSessionID ?? null,
         queueFile: this.config.queueFile,
         slashCommandsEnabled: this.config.slashCommandsEnabled,
         slashCommandScope: this.config.slashCommandScope,
@@ -641,7 +759,7 @@ export class DiscordCommunicateService {
       base.bot = { id: client.user?.id, username: client.user?.username }
       base.guilds = [...client.guilds.cache.values()].map((g) => ({ id: g.id, name: g.name }))
       try {
-        const channel = await this.resolveChannel()
+        const channel = await this.resolveChannel(undefined, { sessionFallback: false })
         base.defaultChannel = { id: channel.id, name: "name" in channel ? channel.name : null }
       } catch (error) {
         base.defaultChannelError = sanitizeError(error, this.config.token)
@@ -1223,10 +1341,16 @@ export class DiscordCommunicateService {
     if (input.kind && !(FEEDBACK_KINDS as readonly string[]).includes(input.kind)) {
       throw new Error(`Unknown feedback kind "${input.kind}". Use one of: ${FEEDBACK_KINDS.join(", ")}.`)
     }
-    const item = await this.feedback.waitForNext(
-      { kind: input.kind, channelId: input.channelId },
-      { timeoutMs: clampTimeoutSeconds(input.timeoutSeconds) * 1000, signal: input.signal, claim: input.claim ?? true },
-    )
+    this.activeFeedbackWaits++
+    let item
+    try {
+      item = await this.feedback.waitForNext(
+        { kind: input.kind, channelId: input.channelId },
+        { timeoutMs: clampTimeoutSeconds(input.timeoutSeconds) * 1000, signal: input.signal, claim: input.claim ?? true },
+      )
+    } finally {
+      this.activeFeedbackWaits--
+    }
     if (!item) {
       return { received: false, timedOut: !input.signal?.aborted, aborted: Boolean(input.signal?.aborted), counts: this.feedback.counts() }
     }
@@ -1301,6 +1425,193 @@ export class DiscordCommunicateService {
     return this.feedback.resolve(id, { by: "ai", note: opts.note, dismissed: opts.dismissed })
   }
 
+  // -- prompting the current AI session ---------------------------------------------
+  //
+  // A queued item alone doesn't ASK anyone. When a tool call reveals the current
+  // session, slash submissions prompt that session (queued delivery — it won't
+  // interrupt a running turn, but an idle session resumes and handles it, then
+  // answers back via answer_feedback). Already-queued items flush the same way
+  // when a new session becomes current. Prompting is once per (item, session).
+
+  bindSessionHost(binding: SessionHostBinding): void {
+    this.sessionHost = binding
+  }
+
+  get currentSessionID(): string | undefined {
+    return this.activeSessionID
+  }
+
+  private async resolveRootSession(sessionID: string): Promise<string> {
+    const cached = this.rootSessionCache.get(sessionID)
+    if (cached) return cached
+    let root = sessionID
+    try {
+      root = (await this.sessionHost?.resolveRootSessionID?.(sessionID)) ?? sessionID
+    } catch {
+      root = sessionID
+    }
+    this.rootSessionCache.set(sessionID, root)
+    return root
+  }
+
+  /**
+   * Create (or reuse) the Discord channel for a session. Called at the start of
+   * a session — its first Discord tool call — never from slash-command handling.
+   * Never throws: failures are logged, recorded for `discord_status`, and retried
+   * (throttled) by later tool calls.
+   */
+  async ensureSessionChannel(sessionID: string): Promise<{ channel: SessionChannelInfo | null; created: boolean; error?: string }> {
+    const inFlight = this.sessionChannelInFlight.get(sessionID)
+    if (inFlight) return inFlight
+    const promise = this.createSessionChannel(sessionID)
+    this.sessionChannelInFlight.set(sessionID, promise)
+    try {
+      return await promise
+    } finally {
+      this.sessionChannelInFlight.delete(sessionID)
+    }
+  }
+
+  private async createSessionChannel(sessionID: string): Promise<{ channel: SessionChannelInfo | null; created: boolean; error?: string }> {
+    try {
+      const client = await this.connect()
+      const existing = this.sessionChannels.get(sessionID)
+      if (existing) {
+        const fetched = await client.channels.fetch(existing.channelId).catch(() => null)
+        if (fetched?.isTextBased()) return { channel: existing, created: false }
+        this.sessionChannels.remove(sessionID) // deleted in Discord — recreate below
+      }
+
+      const guildId = this.config.guildId ?? (await this.defaultChannelGuildId()) ?? this.soleGuildId(client)
+      if (!guildId) {
+        throw new Error(
+          `Could not choose a guild for the session channel (bot is in ${client.guilds.cache.size} guild(s) and no default channel or guildId is configured). ` +
+            `Set guildId (or a default channel) — see SIMPLE_COMMUNICATE_GUILD_ID / the guildId plugin option.`,
+        )
+      }
+      const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null))
+      if (!guild) throw new Error(`Guild ${guildId} not found (is the bot a member?).`)
+
+      const name = sessionChannelName(sessionID)
+      const channels = await guild.channels.fetch().catch(() => guild.channels.cache)
+      const byName = [...channels.values()].find((c) => c?.isTextBased() && "name" in c && c.name === name)
+      if (byName) {
+        const adopted = this.sessionChannels.set({ sessionID, channelId: byName.id, guildId: guild.id, name })
+        this.lastSessionChannelError = undefined
+        return { channel: adopted, created: false }
+      }
+
+      const memberAllow = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+      const channel = await guild.channels.create({
+        name,
+        type: ChannelType.GuildText,
+        topic: truncate(`OpenCode session ${sessionID} — chat here; messages relay to the AI session and its answers post back here.`, 1024),
+        ...(this.config.allowUserIds.length > 0
+          ? {
+              permissionOverwrites: [
+                { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                { id: client.user!.id, allow: memberAllow },
+                ...this.config.allowUserIds.map((id) => ({ id, allow: memberAllow })),
+              ],
+            }
+          : {}),
+      })
+      const info = this.sessionChannels.set({ sessionID, channelId: channel.id, guildId: guild.id, name })
+      this.lastSessionChannelError = undefined
+      await channel
+        .send({
+          content:
+            `👋 This channel belongs to OpenCode session \`${sessionID}\` (Simple Communicate). ` +
+            `Chat here — allowed messages relay straight to the AI in that session, and its answers post back here. ` +
+            `(/ask and /feedback slash commands work too; they never create channels.)`,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => undefined)
+      console.log(`[simple-communicate] Session channel #${name} created for session ${sessionID} in guild ${guild.name}.`)
+      return { channel: info, created: true }
+    } catch (error) {
+      let message = sanitizeError(error, this.config.token)
+      if (/missing permissions|missing access|403/i.test(message)) {
+        message += " The bot likely needs the Manage Channels permission in this server — re-invite it with the updated permissions (see README) or grant its role Manage Channels."
+      }
+      this.lastSessionChannelError = message
+      console.error(`[simple-communicate] Could not create the session channel for ${sessionID}: ${message}`)
+      return { channel: null, created: false, error: message }
+    }
+  }
+
+  private async defaultChannelGuildId(): Promise<string | undefined> {
+    try {
+      const channel = (await this.resolveChannel(undefined, { sessionFallback: false })) as AnyTextChannel & { guildId?: string | null; guild?: { id: string } | null }
+      return channel.guildId ?? channel.guild?.id ?? undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private soleGuildId(client: Client): string | undefined {
+    return client.guilds.cache.size === 1 ? [...client.guilds.cache.keys()][0] : undefined
+  }
+
+  /**
+   * Record that a tool call came from this session (the plugin entry point calls
+   * this on every tool run). At the start of a session this creates its Discord
+   * channel; when the current session changes, queued items not yet prompted to
+   * it are delivered as one summary prompt. Never throws.
+   */
+  async noteSession(sessionID: string): Promise<void> {
+    try {
+      const root = await this.resolveRootSession(sessionID)
+      const changed = this.activeSessionID !== root
+      this.activeSessionID = root
+      if (!this.sessionChannels.get(root)) {
+        const lastAttempt = this.sessionChannelAttempts.get(root) ?? 0
+        if (Date.now() - lastAttempt > 60_000) {
+          this.sessionChannelAttempts.set(root, Date.now())
+          await this.ensureSessionChannel(root)
+        }
+      }
+      if (!changed || !this.sessionHost?.promptSession) return
+      const pending = this.feedback.list({ status: "queued", limit: 100 }).items.filter((i) => !promptedSessionIds(i).includes(root))
+      if (pending.length === 0) return
+      await this.sessionHost.promptSession({ sessionID: root, text: buildSessionPromptSummaryText(pending) })
+      for (const item of pending) this.feedback.markPrompted(item.id, root)
+    } catch (error) {
+      console.error(`[simple-communicate] Could not prompt the current session about queued feedback: ${sanitizeError(error, this.config.token)}`)
+    }
+  }
+
+  /**
+   * Prompt the current session about one new submission. Skipped (with a reason)
+   * when no session is known yet, no host is bound, the item is terminal, or the
+   * AI is already blocked waiting (feedback/message waiters receive it directly).
+   * Never throws — the item stays queued either way.
+   */
+  async promptSessionForItem(
+    item: FeedbackItem,
+    opts: { sessionID?: string; skipMessageWaiterCheck?: boolean } = {},
+  ): Promise<{ prompted: boolean; sessionID?: string; reason?: string; error?: string }> {
+    const sessionID = opts.sessionID ?? this.activeSessionID
+    if (!sessionID) return { prompted: false, reason: "no-current-session" }
+    if (!this.sessionHost?.promptSession) return { prompted: false, reason: "no-session-host" }
+    // Re-read: callers hold clones that predate earlier prompt/claim/answer transitions.
+    const fresh = this.feedback.get(item.id)
+    if (isTerminalStatus(fresh.status)) return { prompted: false, reason: `already-${fresh.status}` }
+    if (this.activeFeedbackWaits > 0 || (!opts.skipMessageWaiterCheck && this.waiters.size > 0)) {
+      return { prompted: false, reason: "ai-already-waiting" }
+    }
+    if (promptedSessionIds(fresh).includes(sessionID)) return { prompted: false, reason: "already-prompted" }
+    try {
+      await this.sessionHost.promptSession({ sessionID, text: buildSessionPromptText(fresh) })
+      this.feedback.markPrompted(item.id, sessionID)
+      return { prompted: true, sessionID }
+    } catch (error) {
+      const message = sanitizeError(error, this.config.token)
+      console.error(`[simple-communicate] Could not prompt session for feedback #${item.id}: ${message}`)
+      return { prompted: false, sessionID, error: message }
+    }
+  }
+
   // -- slash command registration --------------------------------------------------
 
   private async registerSlashCommandsForGuild(client: Client, guild: Guild): Promise<"updated" | "unchanged"> {
@@ -1362,7 +1673,7 @@ export class DiscordCommunicateService {
   // -- slash interaction handling ----------------------------------------------------
 
   private buildFeedbackEmbed(item: FeedbackItem): EmbedBuilder {
-    const emoji: Record<FeedbackKind, string> = { question: "❓", bug: "🐛", idea: "💡", praise: "👍", other: "📝" }
+    const emoji: Record<FeedbackKind, string> = { question: "❓", bug: "🐛", idea: "💡", praise: "👍", other: "📝", chat: "💬" }
     const colors: Record<string, number> = { queued: 0x5865f2, in_progress: 0xfee75c, answered: 0x57f287, resolved: 0x57f287, dismissed: 0x95a5a6 }
     const embed = new EmbedBuilder()
       .setTitle(truncate(`${emoji[item.kind] ?? "📝"} ${FEEDBACK_KIND_LABELS[item.kind] ?? "Feedback"} #${item.id}`, 256))
@@ -1495,7 +1806,10 @@ export class DiscordCommunicateService {
         : { embeds: [embed], components: [this.feedbackButtons(item.id)] },
     )
     const ack = await interaction.fetchReply().catch(() => null)
-    if (ack) this.feedback.attachSourceMessage(item.id, ack.id, ack.url)
+    const recorded = ack ? this.feedback.attachSourceMessage(item.id, ack.id, ack.url) : item
+    // Actually ASK the current AI session — queued-only would leave it unanswered
+    // until its next unrelated turn. Best-effort: failures stay queued + logged.
+    await this.promptSessionForItem(recorded)
   }
 
   private async handleQueueCommand(interaction: ChatInputCommandInteraction): Promise<void> {

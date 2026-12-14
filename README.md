@@ -1,6 +1,6 @@
 # Simple Communicate
 
-An [OpenCode](https://opencode.ai) plugin that gives an AI a Discord voice: it can post updates, ask questions, run questionnaires, request approvals, send files, read replies, and more — through **your** Discord bot, in **your** chosen channel. It also works the other way: people in your Discord can run **`/ask` / `/feedback` slash commands** to queue questions and feedback for the AI, and the AI picks them up, answers back in Discord, and closes the loop (see [Feedback & questions from Discord](#feedback--questions-from-discord-slash-commands)).
+An [OpenCode](https://opencode.ai) plugin that gives an AI a Discord voice: it can post updates, ask questions, run questionnaires, request approvals, send files, read replies, and more — through **your** Discord bot, in **your** chosen channel. It also works the other way: people in your Discord can run **`/ask` / `/feedback` slash commands** to queue questions and feedback for the AI, and the AI picks them up, answers back in Discord, and closes the loop (see [Feedback & questions from Discord](#feedback--questions-from-discord-slash-commands)). Each session also gets its own Discord channel (created at session start, never by a slash command) where the AI asks/answers and plain chat relays straight into the session.
 
 The bot token is the interesting part. You type it into a setup script that *you* run in a terminal. It's stored in a `0600` file **outside your workspace**, read only by the plugin process. It is never a tool argument, never in `opencode.json(c)`, never in tool results, and it's scrubbed from every error message — so the AI can talk all day without ever seeing (or being able to leak) it. See [How the token stays secret](#how-the-token-stays-secret-and-its-limits) for the honest details and limits.
 
@@ -58,7 +58,15 @@ The AI isn't the only one who can start a conversation. When the plugin connects
 3. The AI does the work and calls `discord_answer_feedback 42 "…"`, which **posts the answer back in Discord** — as a reply to the submission's card in the same channel, or by DM for private items — and marks it `answered`. Long answers are chunked at Discord's 2000-char limit. If the DM can't be delivered (closed DMs), the tool says so and the item stays claimable for a retry; nothing is marked answered until Discord accepted the message.
 4. The submitter closes the loop with `/feedback-done 42` or the card's **✅ Done** button (🗑️ dismisses instead). Either side can also close via `discord_resolve_feedback`. Every transition is recorded on the item's timeline (`discord_get_feedback`).
 
-Honest pickup note: the plugin can't inject a prompt into an AI session that isn't running a tool call, so a submission made while no session is active is picked up on the AI's next turn (pending counts show in `discord_status`), or immediately if the AI is blocked in `discord_wait_for_feedback` — e.g. *"Wait for questions on Discord and answer them as they arrive."* The queue caps at 100 pending items and 1000 stored items (oldest resolved/dismissed are pruned first); a full queue refuses new submissions out loud instead of dropping them.
+**Actually asking the AI:** a submission doesn't just sit in the queue. Every Discord tool call reveals its session, and a new submission is **prompted into the current session** (queued delivery — it won't interrupt a running turn; an idle session resumes and handles it, then answers via `discord_answer_feedback`). If the AI is already blocked in `discord_wait_for_feedback`/an `ask_*` tool, it receives the item through that tool instead — no double delivery. If no session is known yet (nobody has called a Discord tool since startup), the item waits in the queue and is prompted into the next session that shows up. The queue caps at 100 pending items and 1000 stored items (oldest resolved/dismissed are pruned first); a full queue refuses new submissions out loud instead of dropping them.
+
+### Session channels
+
+At the **start of a session** (its first Discord tool call — never from a slash command), the plugin creates a dedicated text channel for that (root) session, `#ai-<session>`, in the configured guild (see `guildId` below), posts an intro there, and remembers the mapping across restarts. If `allowUserIds` is set, the channel is private to the bot + those users. From then on, that session's messages default to its channel (an explicit `channel_id` still wins), so the AI asks and answers there.
+
+Plain chat in a session channel **relays properly**: a message from an allowed user is queued as a `chat` item and prompted into that session — unless the AI is already blocked in an `ask_*`/`wait_for_reply` call for that channel, in which case the message goes straight to the waiting tool. Bots and non-allow-listed users are never relayed. `discord_status` reports the current session's channel (or why creation failed). Each session gets its own channel; delete old ones in Discord whenever — the mapping is verified on reuse and recreated if the channel is gone.
+
+Creating channels needs the **Manage Channels** permission for the bot (see the updated invite permissions in Quick start). If it's missing, everything else keeps working — messages just go to the default channel as before.
 
 Commands are visible to everyone who can use apps in the server (Discord has no per-user command ACLs), but submissions and management are enforced in the handler against `allowUserIds` — strangers get an ephemeral refusal and nothing is queued. Registration is idempotent: unchanged command sets aren't re-PUT on every reload.
 
@@ -69,8 +77,8 @@ Commands are visible to everyone who can use apps in the server (Discord has no 
 1. Go to the [Discord developer portal](https://discord.com/developers/applications) → **New Application**.
 2. Open **Bot** → **Add Bot**. Under **Privileged Gateway Intents**, enable **Message Content Intent** (without it, the bot can't read replies — the AI would be talking into a void). The other privileged intents are not needed.
 3. On the same page, **Reset Token** / **Copy** the token. **This is the secret** — don't paste it into chat, code, or config files.
-4. Invite it to your server: **OAuth2 → URL Generator**, scopes `bot`, permissions at least: *View Channel, Send Messages, Send Polls, Read Message History, Embed Links, Attach Files, Add Reactions, Manage Messages, Create Public Threads*. Or build the URL manually:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=309237771328` (the number above, pre-summed)
+4. Invite it to your server: **OAuth2 → URL Generator**, scopes `bot`, permissions at least: *View Channel, Send Messages, Send Polls, Read Message History, Embed Links, Attach Files, Add Reactions, Manage Messages, Manage Channels, Create Public Threads*. Or build the URL manually:
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=309237771344` (the number above, pre-summed; `Manage Channels` is for creating per-session channels)
 5. In Discord, enable **Settings → Advanced → Developer Mode** so you can copy channel/user IDs (right-click a channel or user → *Copy ID*).
 
 ### 2. Store the token (you run this, in your own terminal)
@@ -161,6 +169,8 @@ All non-secret. Precedence: plugin options > environment > `config.json` written
 | `pingUserId` | `pingUserId` / `SIMPLE_COMMUNICATE_PING_USER_ID` | User pinged by `urgent` updates (or any update with `ping: true`). |
 | `allowUserIds` | `allowUserIds` / `SIMPLE_COMMUNICATE_ALLOW_USER_IDS` | If set, only these users' replies/clicks count as answers. Strongly recommended. |
 | `queueFile` | `queueFile` / `SIMPLE_COMMUNICATE_QUEUE_FILE` | Where queued `/ask` + `/feedback` submissions persist (default `~/.config/simple-communicate/queue.json`, mode `0600`). Delete the file to reset the queue. |
+| `guildId` | `guildId` / `SIMPLE_COMMUNICATE_GUILD_ID` | Guild that per-session channels are created in. Unset: the default channel's guild, else the bot's only guild (creation is skipped with a `discord_status` explanation if that's ambiguous). |
+| `sessionChannelsFile` | `sessionChannelsFile` / `SIMPLE_COMMUNICATE_SESSION_CHANNELS_FILE` | Where session→channel mappings persist (default `~/.config/simple-communicate/sessions.json`, mode `0600`). |
 | `slashCommandScope` | `slashCommandScope` / `SIMPLE_COMMUNICATE_SLASH_SCOPE` | Where to register slash commands: `guild` (default — per-server, appears **instantly**), `global` (once for all servers/DMs, can take ~1h to propagate), or `both`. |
 | `slashCommandsEnabled` | `slashCommandsEnabled` / `SIMPLE_COMMUNICATE_SLASH_COMMANDS` | Set `false`/`0` to disable slash-command registration/handling entirely (e.g. if another bot owns those names). |
 | `tokenFile` | `tokenFile` / `SIMPLE_COMMUNICATE_TOKEN_FILE` | Alternate token file location (default `~/.config/simple-communicate/token.txt`). Non-secret path only. |
@@ -187,7 +197,7 @@ npm run typecheck
 npm run setup -- --check
 ```
 
-Layout: `src/index.ts` (tool definitions), `src/service.ts` (Discord logic over discord.js, REST/gateway, slash-command registration/handling, answer delivery), `src/feedback.ts` (the persistent queue: lifecycle, caps, waiters — Discord-free and unit-tested), `src/config.ts` (token/config resolution + redaction), `setup.mjs` (human-only interactive setup), `test/` (node:test, no network, no token needed).
+Layout: `src/index.ts` (tool definitions, session host binding), `src/service.ts` (Discord logic over discord.js, REST/gateway, slash-command registration/handling, session-channel creation/routing/relay, answer delivery, prompting the current session), `src/feedback.ts` (the persistent queue: lifecycle, caps, waiters — Discord-free and unit-tested), `src/session-channels.ts` (session→channel registry), `src/config.ts` (token/config resolution + redaction), `setup.mjs` (human-only interactive setup), `test/` (node:test, no network, no token needed).
 
 To try it against a real bot, run setup, (re)load OpenCode, and ask for `discord_status` — then `discord_send_message` with something harmless. Interactive tools need a human in the channel to answer within `timeout_seconds`.
 
@@ -204,6 +214,8 @@ To try it against a real bot, run setup, (re)load OpenCode, and ask for `discord
 - **`/ask` says only allow-listed users…** — by design when `allowUserIds` is set: add your ID (or set `pingUserId` via setup, which allow-lists you).
 - **The queue refuses new items ("already has 100 pending")** — ask the AI to drain it (`discord_list_feedback` → `discord_answer_feedback`/`discord_resolve_feedback`), or close stale items with `/feedback-done` / `/feedback-dismiss`.
 - **Answers to private `/ask`s fail to DM** — the submitter has DMs from server members closed. The item stays `in_progress`; have them open DMs (or re-submit without `private:true`), then retry `discord_answer_feedback`.
+- **No per-session channel was created** — check `discord_status` → `sessionChannel.error`. Usual causes: the bot lacks **Manage Channels** in that server (re-invite with the updated permissions URL above), or the guild is ambiguous (set `guildId` / a default channel). Creation is retried on later tool calls. Chat relay and session prompting only apply to channels in the registry.
+- **`/ask` queued but the AI didn't react** — prompting needs a known session: if no Discord tool had been called yet, the item is prompted into the first session that calls one. Check `discord_status` → `feedback.currentSessionId`, and the plugin log for prompt failures (archived/deleted sessions reject prompts; the item stays queued for `discord_list_feedback`).
 
 ## Uninstall / revoke
 

@@ -115,6 +115,17 @@ test("slash command scope + enable flag: defaults, validation, and precedence", 
   assert.equal(resolveConfig({ slashCommandsEnabled: false }, deps).slashCommandsEnabled, false)
 })
 
+test("guildId + session channels file resolve from options/env/file config", () => {
+  assert.equal(resolveConfig({}, fakeDeps()).guildId, undefined)
+  assert.match(resolveConfig({}, fakeDeps()).sessionChannelsFile, /simple-communicate\/sessions\.json$/)
+  const deps = fakeDeps()
+  deps.env = { SIMPLE_COMMUNICATE_GUILD_ID: "env-guild", SIMPLE_COMMUNICATE_SESSION_CHANNELS_FILE: "/tmp/env-sessions.json" }
+  const fromEnv = resolveConfig({}, deps)
+  assert.equal(fromEnv.guildId, "env-guild")
+  assert.equal(fromEnv.sessionChannelsFile, "/tmp/env-sessions.json")
+  assert.equal(resolveConfig({ guildId: "opt-guild" }, deps).guildId, "opt-guild")
+})
+
 test("authorAllowed: bots never answer; allow-list restricts humans", () => {
   assert.equal(authorAllowed("1", true, []), false)
   assert.equal(authorAllowed("1", false, []), true)

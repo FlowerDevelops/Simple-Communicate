@@ -85,8 +85,33 @@ export default Plugin.define({
     const service = new DiscordCommunicateService(config)
     const baseDirectory = ctx.location.directory
 
-    const run = async (fn: () => Promise<unknown>, context?: { progress?: (u: AnyRecord) => Promise<void> }) => {
+    // Let Discord slash submissions actually ASK the current session: every tool
+    // call reveals its session (subagents resolve to their root session), and new
+    // queued items are prompted into that session instead of just sitting in the queue.
+    service.bindSessionHost({
+      resolveRootSessionID: async (sessionID) => {
+        let current = sessionID
+        const seen = new Set<string>()
+        for (let depth = 0; depth < 5 && !seen.has(current); depth++) {
+          seen.add(current)
+          const info = await ctx.session.get({ sessionID: current }).catch(() => null)
+          const parent = info?.parentID ? String(info.parentID) : undefined
+          if (!parent) break
+          current = parent
+        }
+        return current
+      },
+      promptSession: async ({ sessionID, text }) => {
+        await ctx.session.prompt({ sessionID, text, delivery: "queue", resume: true })
+      },
+    })
+
+    const run = async (
+      fn: () => Promise<unknown>,
+      context?: { progress?: (u: AnyRecord) => Promise<void>; sessionID?: unknown },
+    ) => {
       try {
+        if (context?.sessionID) await service.noteSession(String(context.sessionID))
         const result = await fn()
         return { content: JSON.stringify(result, null, 2) }
       } catch (error) {
@@ -114,7 +139,7 @@ export default Plugin.define({
       {
         name: "status",
         description:
-          "Check Discord connection: whether a token is configured (never returns it), the bot identity, guilds, the default channel, and feedback-queue counts (pending /ask + /feedback items waiting for you). Call this first if unsure where messages will go or whether anyone is waiting.",
+          "Check Discord connection: whether a token is configured (never returns it), the bot identity, guilds, the default channel, your session's Discord channel (created at session start when the AI first uses these tools; your messages default there), and feedback-queue counts. Call this first if unsure where messages will go or whether anyone is waiting.",
         input: schema({}),
         execute: async (_input, context) => run(() => service.status(), context),
       },
@@ -493,7 +518,7 @@ export default Plugin.define({
       {
         name: "list_feedback",
         description:
-          "List queued feedback/questions people submitted in Discord with the /ask and /feedback slash commands (persisted across restarts — check me when a turn starts, or see counts in discord_status). Default status=queued (new, unclaimed), oldest first; peek only — nothing is claimed or removed. The loop: list_feedback (or wait_for_feedback) -> claim_feedback -> do the work -> answer_feedback (posts the reply back in Discord) -> the human closes with /feedback-done or you resolve_feedback.",
+          "List queued feedback/questions people submitted in Discord with the /ask and /feedback slash commands (persisted across restarts; a submission also prompts the current session automatically when one is known — check me when a turn starts, or see counts in discord_status). Default status=queued (new, unclaimed), oldest first; peek only — nothing is claimed or removed. The loop: list_feedback (or wait_for_feedback) -> claim_feedback -> do the work -> answer_feedback (posts the reply back in Discord) -> the human closes with /feedback-done or you resolve_feedback.",
         input: schema(
           {
             status: {
@@ -501,7 +526,7 @@ export default Plugin.define({
               enum: ["queued", "in_progress", "answered", "resolved", "dismissed", "pending", "all"],
               description: "Which items to return (default queued = new and waiting for the AI). pending = queued+in_progress+answered.",
             },
-            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "Only this kind (question = /ask; bug/idea/praise/other = /feedback)." },
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other", "chat"], description: "Only this kind (question = /ask; bug/idea/praise/other = /feedback; chat = plain messages relayed from the session channel)." },
             channel_id: channelProp,
             author_id: str("Only items from this Discord user ID."),
             limit: num("Max items, oldest first (default 20, max 100)."),
@@ -535,7 +560,7 @@ export default Plugin.define({
         input: schema(
           {
             id: str("Queue number to claim (e.g. 42). Omit to claim the oldest queued item."),
-            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "With no id: only claim this kind." },
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other", "chat"], description: "With no id: only claim this kind." },
             channel_id: channelProp,
           },
           [],
@@ -557,7 +582,7 @@ export default Plugin.define({
           "Block until the next feedback/question is queued in Discord (or a timeout passes) and return it — claimed (in_progress) by default, so the handling loop is: wait_for_feedback -> work -> answer_feedback. Use this when told to 'wait for questions/feedback on Discord': the human runs /ask or /feedback whenever ready, even mid-session. If items are already queued this returns the oldest immediately. Filters: kind, channel_id. claim:false peeks without claiming.",
         input: schema(
           {
-            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "Only wait for this kind." },
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other", "chat"], description: "Only wait for this kind." },
             channel_id: channelProp,
             timeout_seconds: timeoutProp,
             claim: bool("Claim the item (default true). Set false to peek at the next queued item without claiming it."),

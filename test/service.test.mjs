@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import {
   buildAnswerChunks,
+  buildSessionPromptText,
   buildSlashCommands,
   chunkArray,
   chunkText,
@@ -12,6 +13,7 @@ import {
   normalizeChannelName,
   parseColor,
   sameSlashCommandSet,
+  sessionChannelName,
   truncate,
 } from "../src/service.ts"
 import { DiscordCommunicateService } from "../src/service.ts"
@@ -131,13 +133,15 @@ test("waiter times out (min clamp applies in real calls; here we abort)", async 
 })
 
 function serviceWithQueue(allowUserIds = []) {
-  const queueFile = join(mkdtempSync(join(tmpdir(), "sc-svc-queue-")), "queue.json")
+  const dir = mkdtempSync(join(tmpdir(), "sc-svc-queue-"))
   const cfg = resolveConfig(
-    { allowUserIds, queueFile },
+    { allowUserIds, queueFile: join(dir, "queue.json"), sessionChannelsFile: join(dir, "sessions.json") },
     { env: {}, home: "/home/test", readTextFile: () => undefined, fileExists: () => false },
   )
   return new DiscordCommunicateService(cfg)
 }
+
+const tick = () => new Promise((resolvePromise) => setImmediate(resolvePromise))
 
 const submission = (overrides = {}) => ({
   kind: "question",
@@ -217,6 +221,166 @@ test("service claim/list/wait cooperate over the queue", async () => {
   assert.equal(waited.item.id, 1)
   assert.equal(waited.item.status, "in_progress")
   assert.equal(svc.getFeedback("#1").status, "in_progress")
+  await svc.destroy()
+})
+
+test("sessionChannelName slugifies session ids for Discord", () => {
+  assert.equal(sessionChannelName("ses_ABC-123_x"), "ai-ses-abc-123-x")
+  assert.equal(sessionChannelName("!!!"), "ai-session")
+  assert.ok(sessionChannelName("s".repeat(500)).length <= 100)
+})
+
+test("promptSessionForItem asks the current session, once, and never creates a channel", async () => {
+  const svc = serviceWithQueue()
+  const calls = []
+  svc.bindSessionHost({ promptSession: async (req) => void calls.push(req) })
+  const item = svc.submitFeedback(submission())
+
+  const noSession = await svc.promptSessionForItem(item)
+  assert.deepEqual(noSession, { prompted: false, reason: "no-current-session" })
+  assert.equal(calls.length, 0)
+
+  svc.activeSessionID = "ses_a" // a tool call has revealed the current session
+  const prompted = await svc.promptSessionForItem(item)
+  assert.equal(prompted.prompted, true)
+  assert.equal(prompted.sessionID, "ses_a")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].sessionID, "ses_a")
+  assert.match(calls[0].text, /#1/)
+  assert.match(calls[0].text, /Will it rain\?/)
+  assert.match(calls[0].text, /discord_answer_feedback 1/)
+  assert.match(buildSessionPromptText(item), /via \/ask/)
+
+  const again = await svc.promptSessionForItem(item)
+  assert.equal(again.prompted, false)
+  assert.equal(again.reason, "already-prompted")
+  assert.equal(calls.length, 1)
+  // Slash submissions prompt the session; they must never create its channel.
+  assert.equal(svc.sessionChannels.list().length, 0)
+  await svc.destroy()
+})
+
+test("prompt failure is reported, not thrown, and leaves the item queued", async () => {
+  const svc = serviceWithQueue()
+  svc.bindSessionHost({
+    promptSession: async () => {
+      throw new Error("session gone boom")
+    },
+  })
+  svc.activeSessionID = "ses_a"
+  const item = svc.submitFeedback(submission())
+  const result = await svc.promptSessionForItem(item)
+  assert.equal(result.prompted, false)
+  assert.match(result.error, /session gone boom/)
+  assert.equal(svc.feedback.get(1).status, "queued")
+  await svc.destroy()
+})
+
+test("no prompt while the AI is already blocked in wait_for_feedback (it receives the item directly)", async () => {
+  const svc = serviceWithQueue()
+  const calls = []
+  svc.bindSessionHost({ promptSession: async (req) => void calls.push(req) })
+  svc.activeSessionID = "ses_a"
+  const waiting = svc.waitForFeedback({ timeoutSeconds: 5 })
+  const item = svc.submitFeedback(submission())
+  const result = await svc.promptSessionForItem(item)
+  assert.equal(result.prompted, false)
+  assert.equal(result.reason, "ai-already-waiting")
+  const got = await waiting
+  assert.equal(got.received, true)
+  assert.equal(got.item.id, item.id)
+  assert.equal(got.item.status, "in_progress")
+  assert.equal(calls.length, 0)
+  await svc.destroy()
+})
+
+test("noteSession flushes already-queued items to a newly current session (once per session)", async () => {
+  const svc = serviceWithQueue()
+  const calls = []
+  svc.bindSessionHost({ promptSession: async (req) => void calls.push(req) })
+  svc.submitFeedback(submission()) // queued while no session was current
+  await svc.noteSession("ses_a")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].sessionID, "ses_a")
+  assert.match(calls[0].text, /queued submission/)
+  assert.match(calls[0].text, /#1/)
+  await svc.noteSession("ses_a") // same session again: no re-prompt
+  assert.equal(calls.length, 1)
+  await svc.noteSession("ses_b") // a different current session gets it too
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].sessionID, "ses_b")
+  await svc.destroy()
+})
+
+test("session-channel chat relays as a queued chat item prompted to its session", async () => {
+  const svc = serviceWithQueue(["owner-1"])
+  const calls = []
+  svc.bindSessionHost({ promptSession: async (req) => void calls.push(req) })
+  svc.sessionChannels.set({ sessionID: "ses_root", channelId: "sess-chan", guildId: "g1", name: "ai-ses-root" })
+
+  svc.handleIncomingMessage({
+    id: "m1", channelId: "sess-chan",
+    author: { id: "owner-1", username: "sam", bot: false },
+    content: "hello from the session channel", createdTimestamp: Date.now(), url: "https://discord.example/m1",
+  })
+  await tick()
+  const chats = svc.feedback.list({ status: "queued", kind: "chat" }).items
+  assert.equal(chats.length, 1)
+  assert.equal(chats[0].text, "hello from the session channel")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].sessionID, "ses_root")
+  assert.match(calls[0].text, /session channel/)
+  assert.match(calls[0].text, /hello from the session channel/)
+
+  // Strangers, bots, and non-session channels are buffered only — never relayed.
+  svc.handleIncomingMessage({
+    id: "m2", channelId: "sess-chan",
+    author: { id: "stranger", username: "eve", bot: false },
+    content: "sneaky", createdTimestamp: Date.now(),
+  })
+  svc.handleIncomingMessage({
+    id: "m3", channelId: "sess-chan",
+    author: { id: "otherbot", username: "botty", bot: true },
+    content: "beep", createdTimestamp: Date.now(),
+  })
+  svc.handleIncomingMessage({
+    id: "m4", channelId: "elsewhere",
+    author: { id: "owner-1", username: "sam", bot: false },
+    content: "wrong channel", createdTimestamp: Date.now(),
+  })
+  await tick()
+  assert.equal(svc.feedback.list({ status: "all" }).items.length, 1)
+  assert.equal(calls.length, 1)
+  await svc.destroy()
+})
+
+test("a message consumed by a waiting ask/wait tool is not relayed a second time", async () => {
+  const svc = serviceWithQueue()
+  const calls = []
+  svc.bindSessionHost({ promptSession: async (req) => void calls.push(req) })
+  svc.sessionChannels.set({ sessionID: "ses_root", channelId: "sess-chan", guildId: "g1", name: "ai-ses-root" })
+  const waiting = svc.waitForBufferedMessage("sess-chan", { timeoutSeconds: 5 })
+  svc.handleIncomingMessage({
+    id: "m1", channelId: "sess-chan",
+    author: { id: "u1", username: "sam", bot: false },
+    content: "the answer is 42", createdTimestamp: Date.now(),
+  })
+  assert.equal((await waiting)?.content, "the answer is 42")
+  await tick()
+  assert.equal(svc.feedback.list({ status: "all" }).items.length, 0)
+  assert.equal(calls.length, 0)
+  await svc.destroy()
+})
+
+test("ensureSessionChannel without a token fails soft (no throw, no channel)", async () => {
+  const svc = serviceWithQueue()
+  const result = await svc.ensureSessionChannel("ses_x")
+  assert.equal(result.channel, null)
+  assert.match(result.error, /No Discord bot token/)
+  assert.equal(svc.sessionChannels.list().length, 0)
+  svc.activeSessionID = "ses_x"
+  const status = await svc.status()
+  assert.match(String(status.sessionChannel.error), /No Discord bot token/)
   await svc.destroy()
 })
 
