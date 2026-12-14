@@ -27,6 +27,7 @@ export interface FileConfig {
   sessionChannelsFile?: string
   slashCommandScope?: SlashCommandScope
   slashCommandsEnabled?: boolean
+  autoResolveFeedback?: boolean
 }
 
 export type PluginOptionsInput = Record<string, unknown>
@@ -52,6 +53,8 @@ export interface ResolvedConfig {
   slashCommandScope: SlashCommandScope
   /** Register/handle the /ask + /feedback slash commands at all (default true). */
   slashCommandsEnabled: boolean
+  /** Auto-resolve items once an answer is delivered (no /feedback-done needed). Default true. */
+  autoResolveFeedback: boolean
   hasToken: boolean
 }
 
@@ -224,6 +227,11 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     asBool(env.SIMPLE_COMMUNICATE_SLASH_COMMANDS) ??
     fileConfig.slashCommandsEnabled ??
     true
+  const autoResolveFeedback =
+    asBool(options.autoResolveFeedback) ??
+    asBool(env.SIMPLE_COMMUNICATE_AUTO_RESOLVE) ??
+    fileConfig.autoResolveFeedback ??
+    true
 
   return {
     token,
@@ -240,6 +248,7 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     sessionChannelsFile,
     slashCommandScope,
     slashCommandsEnabled,
+    autoResolveFeedback,
     hasToken: Boolean(token),
   }
 }
@@ -266,6 +275,7 @@ function readFileConfigWith(
           sessionChannelsFile: asString(obj.sessionChannelsFile),
           slashCommandScope: normalizeSlashScope(obj.slashCommandScope),
           slashCommandsEnabled: asBool(obj.slashCommandsEnabled),
+          autoResolveFeedback: asBool(obj.autoResolveFeedback),
         }
       }
       return {}

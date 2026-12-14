@@ -1,13 +1,8 @@
 {
-  "$schema": "https://opencode.ai/config.json",
-  // Dogfood config: opening OpenCode in this repo loads the plugin from ./ .
-  // For your own projects, copy the snippet from the README instead.
-  // NOTE: never put a token in this file — the bot token lives outside the
-  // workspace (see `npm run setup`), where the AI never receives it.
-  "plugins": [
-    {
-      "package": "./",
-      "options": {}
-    }
-  ]
+  "$schema": "https://opencode.ai/config.json"
+  // Plugin unregistered: the Simple Communicate Discord plugin was removed
+  // from ~/.config/opencode/plugins/ and from this file at the owner's
+  // request, and a stop-using notice was posted to all Discord channels.
+  // Re-adding { "package": "./" } here (plus `npm install`) would re-enable
+  // it for this repo only. Never put a bot token in this file.
 }

@@ -779,7 +779,7 @@ export default Plugin.define({
       editor.namespace({
         name: "discord",
         description:
-          "Communicate with people over Discord via the user's bot: send updates/messages/embeds/DMs/files, ask questions (text, buttons, dropdowns, yes/no approvals, questionnaires, polls), wait for and read replies, edit/react/pin, threads, channel discovery — and drain the feedback queue: people run /ask and /feedback slash commands in Discord, which queue persistently; use list_feedback / wait_for_feedback to pick items up, claim_feedback, then answer_feedback to reply in Discord and resolve_feedback to close. The bot token is never available to tools; the default channel is the one the user configured.",
+          "Communicate with people over Discord via the user's bot: send updates/messages/embeds/DMs/files, ask questions (text, buttons, dropdowns, yes/no approvals, questionnaires, polls), wait for and read replies, edit/react/pin, threads, channel discovery — and drain the feedback queue: people run /ask and /feedback slash commands in Discord, which queue persistently; use list_feedback / wait_for_feedback to pick items up, claim_feedback, then answer_feedback to reply in Discord (items auto-resolve on delivery by default — no /feedback-done needed — unless autoResolveFeedback is off). The bot token is never available to tools; the default channel is the one the user configured.",
       })
       for (const tool of tools) {
         editor.add({

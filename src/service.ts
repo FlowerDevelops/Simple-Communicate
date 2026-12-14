@@ -1434,7 +1434,17 @@ export class DiscordCommunicateService {
       { text: answerText, delivery, channelId: deliveryChannelId, messageId: messageIds[messageIds.length - 1] },
       "ai",
     )
-    return { item: recorded, delivery, messageIds }
+    // Auto-resolve on successful delivery so users never need /feedback-done
+    // (configurable: autoResolveFeedback=false / SIMPLE_COMMUNICATE_AUTO_RESOLVE=0).
+    let finalItem = recorded
+    if (this.config.autoResolveFeedback) {
+      try {
+        finalItem = this.feedback.resolve(recorded.id, { by: "ai", note: "auto-resolved after answer delivery" })
+      } catch {
+        // Keep the answered item if resolving raced with someone else closing it.
+      }
+    }
+    return { item: finalItem, delivery, messageIds }
   }
 
   resolveFeedback(id: number | string, opts: { dismissed?: boolean; note?: string } = {}): FeedbackItem {
