@@ -19,7 +19,7 @@
  *   node setup.mjs --channel <id>  set default channel non-interactively (with --check-style token prompt)
  *   node setup.mjs --ping <userId> user to ping / accept answers from
  *   node setup.mjs --allow <id,id> extra allowed user IDs
- *   --token-file <path>  --config-file <path>   override locations
+ *   --token-file <path>  --config-file <path>  --queue-file <path>   override locations
  */
 import { createInterface } from "node:readline/promises"
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -29,7 +29,7 @@ import { dirname, join } from "node:path"
 const API = "https://discord.com/api/v10"
 
 function parseArgs(argv) {
-  const args = { check: false, channel: undefined, ping: undefined, allow: undefined, tokenFile: undefined, configFile: undefined }
+  const args = { check: false, channel: undefined, ping: undefined, allow: undefined, tokenFile: undefined, configFile: undefined, queueFile: undefined }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === "--check") args.check = true
@@ -38,8 +38,9 @@ function parseArgs(argv) {
     else if (a === "--allow") args.allow = argv[++i]
     else if (a === "--token-file") args.tokenFile = argv[++i]
     else if (a === "--config-file") args.configFile = argv[++i]
+    else if (a === "--queue-file") args.queueFile = argv[++i]
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: node setup.mjs [--check] [--channel <id>] [--ping <userId>] [--allow <id,id>] [--token-file <path>] [--config-file <path>]")
+      console.log("Usage: node setup.mjs [--check] [--channel <id>] [--ping <userId>] [--allow <id,id>] [--token-file <path>] [--config-file <path>] [--queue-file <path>]")
       process.exit(0)
     } else {
       console.error(`Unknown argument: ${a}\nRun with --help.`)
@@ -59,6 +60,7 @@ function defaultPaths(args) {
   return {
     tokenFile: expand(args.tokenFile) || process.env.SIMPLE_COMMUNICATE_TOKEN_FILE || join(configHome, "token.txt"),
     configFile: expand(args.configFile) || process.env.SIMPLE_COMMUNICATE_CONFIG_FILE || join(configHome, "config.json"),
+    queueFile: expand(args.queueFile) || process.env.SIMPLE_COMMUNICATE_QUEUE_FILE || join(configHome, "queue.json"),
   }
 }
 
@@ -160,7 +162,7 @@ async function promptHidden(question) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  const { tokenFile, configFile } = defaultPaths(args)
+  const { tokenFile, configFile, queueFile } = defaultPaths(args)
 
   if (args.check) {
     const token =
@@ -187,6 +189,20 @@ async function main() {
     }
     if (cfg.pingUserId) console.log(`Ping user: ${cfg.pingUserId}`)
     if (Array.isArray(cfg.allowUserIds) && cfg.allowUserIds.length) console.log(`Allow-listed answerers: ${cfg.allowUserIds.join(", ")}`)
+    console.log(`Feedback queue file: ${queueFile}`)
+    try {
+      if (existsSync(queueFile)) {
+        const items = JSON.parse(readFileSync(queueFile, "utf8"))?.items
+        if (Array.isArray(items)) {
+          const pending = items.filter((i) => ["queued", "in_progress", "answered"].includes(i?.status)).length
+          console.log(`Queued feedback/questions: ${pending} pending (${items.length} total stored)`)
+        }
+      } else {
+        console.log("Queued feedback/questions: none yet (created on the first /ask or /feedback).")
+      }
+    } catch {
+      console.log("Queued feedback/questions: queue file exists but could not be parsed — the plugin will report a load error in discord_status.")
+    }
     return
   }
 
@@ -286,6 +302,7 @@ async function main() {
     console.log(`Default channel: ${defaultChannelId}${found ? ` (#${found.name})` : ""} — the AI's messages go here unless a tool call passes channel_id.`)
   }
   console.log("\nDone. Start/reload OpenCode and ask the AI to use discord_status to verify.")
+  console.log("In Discord, people can then run /ask and /feedback — submissions queue for the AI (see README, “Feedback & questions from Discord”).")
   console.log("Tip: run `npm run setup -- --check` anytime to verify without printing the token.")
 }
 

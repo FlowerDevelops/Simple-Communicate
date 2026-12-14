@@ -15,11 +15,16 @@ import { join } from "node:path"
  * this module that leaves the plugin is token-free by construction.
  */
 
+export type SlashCommandScope = "guild" | "global" | "both"
+
 export interface FileConfig {
   defaultChannelId?: string
   defaultChannelName?: string
   pingUserId?: string
   allowUserIds?: string[]
+  queueFile?: string
+  slashCommandScope?: SlashCommandScope
+  slashCommandsEnabled?: boolean
 }
 
 export type PluginOptionsInput = Record<string, unknown>
@@ -35,7 +40,29 @@ export interface ResolvedConfig {
   defaultChannelName: string | undefined
   pingUserId: string | undefined
   allowUserIds: string[]
+  /** Where queued Discord feedback/questions are persisted (same config dir as the token; 0600). */
+  queueFile: string
+  /** guild = register per-guild (instant, default); global = once everywhere (~1h to propagate); both = register both ways. */
+  slashCommandScope: SlashCommandScope
+  /** Register/handle the /ask + /feedback slash commands at all (default true). */
+  slashCommandsEnabled: boolean
   hasToken: boolean
+}
+
+export function normalizeSlashScope(value: unknown): SlashCommandScope | undefined {
+  const v = String(value ?? "").trim().toLowerCase()
+  return v === "guild" || v === "global" || v === "both" ? v : undefined
+}
+
+/** Interpret a boolean-ish plugin option / env value; undefined when neither recognized spelling. */
+export function asBool(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase()
+    if (["1", "true", "yes", "on"].includes(v)) return true
+    if (["0", "false", "no", "off"].includes(v)) return false
+  }
+  return undefined
 }
 
 export const SETUP_HINT =
@@ -84,6 +111,9 @@ function readFileConfig(path: string): FileConfig {
       defaultChannelName: asString(obj.defaultChannelName),
       pingUserId: asString(obj.pingUserId),
       allowUserIds: asStringList(obj.allowUserIds),
+      queueFile: asString(obj.queueFile),
+      slashCommandScope: normalizeSlashScope(obj.slashCommandScope),
+      slashCommandsEnabled: asBool(obj.slashCommandsEnabled),
     }
   } catch {
     return {}
@@ -105,7 +135,7 @@ export interface ResolveConfigDeps {
  * - token: env SIMPLE_COMMUNICATE_DISCORD_TOKEN, env DISCORD_BOT_TOKEN, token file
  * - token file: env SIMPLE_COMMUNICATE_TOKEN_FILE, options.tokenFile, default path
  * - config file: env SIMPLE_COMMUNICATE_CONFIG_FILE, options.configFile, default path
- * - default channel / ping user / allow list: plugin options, env, config file
+ * - default channel / ping user / allow list / queue file / slash scope: plugin options, env, config file
  *
  * Note there is deliberately NO `options.token`: plugin options live in
  * opencode.json(c), which the AI can legitimately read, so a token must
@@ -164,6 +194,21 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     ]),
   ]
 
+  const queueFile = expandHome(
+    env.SIMPLE_COMMUNICATE_QUEUE_FILE?.trim() || asString(options.queueFile) || fileConfig.queueFile || join(configHome, "queue.json"),
+    home,
+  )
+  const slashCommandScope =
+    normalizeSlashScope(options.slashCommandScope) ||
+    normalizeSlashScope(env.SIMPLE_COMMUNICATE_SLASH_SCOPE) ||
+    fileConfig.slashCommandScope ||
+    "guild"
+  const slashCommandsEnabled =
+    asBool(options.slashCommandsEnabled) ??
+    asBool(env.SIMPLE_COMMUNICATE_SLASH_COMMANDS) ??
+    fileConfig.slashCommandsEnabled ??
+    true
+
   return {
     token,
     tokenSource: envToken ? "env" : fileToken ? "file" : undefined,
@@ -174,6 +219,9 @@ export function resolveConfig(options: PluginOptionsInput = {}, deps: ResolveCon
     defaultChannelName,
     pingUserId,
     allowUserIds,
+    queueFile,
+    slashCommandScope,
+    slashCommandsEnabled,
     hasToken: Boolean(token),
   }
 }
@@ -195,6 +243,9 @@ function readFileConfigWith(
           defaultChannelName: asString(obj.defaultChannelName),
           pingUserId: asString(obj.pingUserId),
           allowUserIds: asStringList(obj.allowUserIds),
+          queueFile: asString(obj.queueFile),
+          slashCommandScope: normalizeSlashScope(obj.slashCommandScope),
+          slashCommandsEnabled: asBool(obj.slashCommandsEnabled),
         }
       }
       return {}

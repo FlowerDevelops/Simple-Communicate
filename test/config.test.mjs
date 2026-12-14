@@ -90,6 +90,31 @@ test("redactSecrets removes the configured token and token-shaped strings", () =
   assert.equal(redactSecrets("No Discord bot token found. Run setup."), "No Discord bot token found. Run setup.")
 })
 
+test("queue file defaults next to token.txt; option/env override it, ~ expands", () => {
+  const cfg = resolveConfig({}, fakeDeps())
+  assert.match(cfg.queueFile, /simple-communicate\/queue\.json$/)
+  const custom = resolveConfig({ queueFile: "~/queues/feedback.json" }, fakeDeps())
+  assert.equal(custom.queueFile, "/home/test/queues/feedback.json")
+  const deps = fakeDeps()
+  deps.env = { SIMPLE_COMMUNICATE_QUEUE_FILE: "/tmp/env-queue.json" }
+  assert.equal(resolveConfig({ queueFile: "/tmp/opt.json" }, deps).queueFile, "/tmp/env-queue.json")
+})
+
+test("slash command scope + enable flag: defaults, validation, and precedence", () => {
+  const dflt = resolveConfig({}, fakeDeps())
+  assert.equal(dflt.slashCommandScope, "guild")
+  assert.equal(dflt.slashCommandsEnabled, true)
+  assert.equal(resolveConfig({ slashCommandScope: "both" }, fakeDeps()).slashCommandScope, "both")
+  assert.equal(resolveConfig({ slashCommandScope: "nonsense" }, fakeDeps()).slashCommandScope, "guild")
+  const deps = fakeDeps()
+  deps.env = { SIMPLE_COMMUNICATE_SLASH_SCOPE: "global", SIMPLE_COMMUNICATE_SLASH_COMMANDS: "false" }
+  const fromEnv = resolveConfig({}, deps)
+  assert.equal(fromEnv.slashCommandScope, "global")
+  assert.equal(fromEnv.slashCommandsEnabled, false)
+  // A boolean option false must win over a true-looking env (no ||-style swallowing).
+  assert.equal(resolveConfig({ slashCommandsEnabled: false }, deps).slashCommandsEnabled, false)
+})
+
 test("authorAllowed: bots never answer; allow-list restricts humans", () => {
   assert.equal(authorAllowed("1", true, []), false)
   assert.equal(authorAllowed("1", false, []), true)

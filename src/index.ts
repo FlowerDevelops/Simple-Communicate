@@ -9,7 +9,10 @@ import type { ChoiceOption, QuestionnaireQuestion, UpdateLevel } from "./service
  * Tools (namespace `discord`): send messages/updates/embeds/DMs/files, ask
  * free-text questions, multiple-choice and dropdown questions, yes/no
  * approval requests, multi-question questionnaires, native polls, wait for
- * and read replies, edit/delete/react/pin, threads, and channel discovery.
+ * and read replies, edit/delete/react/pin, threads, channel discovery — plus
+ * the queued feedback loop: humans run /ask and /feedback in Discord, those
+ * submissions queue persistently, and list/wait/claim/answer/resolve tools
+ * here let the AI pick them up and answer back in Discord.
  *
  * The bot token is read by this plugin process only (env var or a 0600 file
  * outside the workspace written by `npm run setup`). It is never a tool
@@ -111,7 +114,7 @@ export default Plugin.define({
       {
         name: "status",
         description:
-          "Check Discord connection: whether a token is configured (never returns it), the bot identity, guilds, and the default channel the user configured. Call this first if unsure where messages will go.",
+          "Check Discord connection: whether a token is configured (never returns it), the bot identity, guilds, the default channel, and feedback-queue counts (pending /ask + /feedback items waiting for you). Call this first if unsure where messages will go or whether anyone is waiting.",
         input: schema({}),
         execute: async (_input, context) => run(() => service.status(), context),
       },
@@ -488,6 +491,127 @@ export default Plugin.define({
           ),
       },
       {
+        name: "list_feedback",
+        description:
+          "List queued feedback/questions people submitted in Discord with the /ask and /feedback slash commands (persisted across restarts — check me when a turn starts, or see counts in discord_status). Default status=queued (new, unclaimed), oldest first; peek only — nothing is claimed or removed. The loop: list_feedback (or wait_for_feedback) -> claim_feedback -> do the work -> answer_feedback (posts the reply back in Discord) -> the human closes with /feedback-done or you resolve_feedback.",
+        input: schema(
+          {
+            status: {
+              type: "string",
+              enum: ["queued", "in_progress", "answered", "resolved", "dismissed", "pending", "all"],
+              description: "Which items to return (default queued = new and waiting for the AI). pending = queued+in_progress+answered.",
+            },
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "Only this kind (question = /ask; bug/idea/praise/other = /feedback)." },
+            channel_id: channelProp,
+            author_id: str("Only items from this Discord user ID."),
+            limit: num("Max items, oldest first (default 20, max 100)."),
+          },
+          [],
+        ),
+        execute: async (input: AnyRecord, context) =>
+          run(
+            async () =>
+              service.listFeedback({
+                status: input.status ? input.status : undefined,
+                kind: input.kind ? input.kind : undefined,
+                channelId: input.channel_id ? String(input.channel_id) : undefined,
+                authorId: input.author_id ? String(input.author_id) : undefined,
+                limit: input.limit !== undefined ? Number(input.limit) : undefined,
+              }),
+            context,
+          ),
+      },
+      {
+        name: "get_feedback",
+        description:
+          "Fetch one queued feedback/question item by its queue number (id like \"42\" or \"#42\"), including status, the AI's recorded answer, resolution, and event history.",
+        input: schema({ id: str("Queue number, e.g. 42 or #42.") }, ["id"]),
+        execute: async (input: AnyRecord, context) => run(async () => service.getFeedback(String(input.id ?? "")), context),
+      },
+      {
+        name: "claim_feedback",
+        description:
+          "Claim a queued item so it moves queued -> in_progress (\"with the AI\"). Pass id to claim a specific item, or omit it to claim the oldest queued match (optional kind/channel_id filter). Re-claiming an in-progress item is a harmless no-op. Claim before doing the work so a restart/crash leaves a visible in-progress item instead of a silently lost one.",
+        input: schema(
+          {
+            id: str("Queue number to claim (e.g. 42). Omit to claim the oldest queued item."),
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "With no id: only claim this kind." },
+            channel_id: channelProp,
+          },
+          [],
+        ),
+        execute: async (input: AnyRecord, context) =>
+          run(
+            async () =>
+              service.claimFeedback({
+                id: input.id ? String(input.id) : undefined,
+                kind: input.kind ? input.kind : undefined,
+                channelId: input.channel_id ? String(input.channel_id) : undefined,
+              }),
+            context,
+          ),
+      },
+      {
+        name: "wait_for_feedback",
+        description:
+          "Block until the next feedback/question is queued in Discord (or a timeout passes) and return it — claimed (in_progress) by default, so the handling loop is: wait_for_feedback -> work -> answer_feedback. Use this when told to 'wait for questions/feedback on Discord': the human runs /ask or /feedback whenever ready, even mid-session. If items are already queued this returns the oldest immediately. Filters: kind, channel_id. claim:false peeks without claiming.",
+        input: schema(
+          {
+            kind: { type: "string", enum: ["question", "bug", "idea", "praise", "other"], description: "Only wait for this kind." },
+            channel_id: channelProp,
+            timeout_seconds: timeoutProp,
+            claim: bool("Claim the item (default true). Set false to peek at the next queued item without claiming it."),
+          },
+          [],
+        ),
+        execute: async (input: AnyRecord, context) => {
+          await progress(context, "Waiting for Discord feedback/questions…")
+          return run(
+            () =>
+              service.waitForFeedback({
+                kind: input.kind ? input.kind : undefined,
+                channelId: input.channel_id ? String(input.channel_id) : undefined,
+                timeoutSeconds: input.timeout_seconds !== undefined ? Number(input.timeout_seconds) : undefined,
+                claim: input.claim !== undefined ? Boolean(input.claim) : undefined,
+                signal: context.signal,
+              }),
+            context,
+          )
+        },
+      },
+      {
+        name: "answer_feedback",
+        description:
+          "Answer a queued feedback/question (#id) and post the answer back in Discord: as a reply to the submission's acknowledgement card in the same channel, or by DM when the item was submitted privately. Marks the item answered (records delivery + message ids); the human then closes it with /feedback-done or the Done button. Long answers are chunked at Discord's 2000-char limit. If delivery fails (e.g. DMs closed) the item stays claimable and the error says so — fix and call again. Prefer this over resolve_feedback so the person actually gets their answer.",
+        input: schema({ id: str("Queue number, e.g. 42 or #42."), answer: str("The answer/feedback-response text to post in Discord.") }, ["id", "answer"]),
+        execute: async (input: AnyRecord, context) => {
+          await progress(context, "Posting the Discord answer…")
+          return run(() => service.answerFeedback(String(input.id ?? ""), String(input.answer ?? "")), context)
+        },
+      },
+      {
+        name: "resolve_feedback",
+        description:
+          "Close a feedback item without (another) Discord post: resolved by default, or dismissed:true with an optional note. Use after answer_feedback when the human has confirmed, or to dismiss stale/no-longer-needed items. Prefer answer_feedback first so the submitter hears back.",
+        input: schema(
+          {
+            id: str("Queue number, e.g. 42 or #42."),
+            dismissed: bool("true = dismiss instead of resolve."),
+            note: str("Optional closing note recorded on the item."),
+          },
+          ["id"],
+        ),
+        execute: async (input: AnyRecord, context) =>
+          run(
+            async () =>
+              service.resolveFeedback(String(input.id ?? ""), {
+                dismissed: Boolean(input.dismissed),
+                note: input.note ? String(input.note) : undefined,
+              }),
+            context,
+          ),
+      },
+      {
         name: "edit_message",
         description:
           "Edit the bot's own message in place (≤2000 chars) — e.g. update a status/progress message instead of spamming new ones. channel_id + message_id required.",
@@ -584,7 +708,7 @@ export default Plugin.define({
       editor.namespace({
         name: "discord",
         description:
-          "Communicate with people over Discord via the user's bot: send updates/messages/embeds/DMs/files, ask questions (text, buttons, dropdowns, yes/no approvals, questionnaires, polls), wait for and read replies, edit/react/pin, threads, channel discovery. The bot token is never available to tools; the default channel is the one the user configured.",
+          "Communicate with people over Discord via the user's bot: send updates/messages/embeds/DMs/files, ask questions (text, buttons, dropdowns, yes/no approvals, questionnaires, polls), wait for and read replies, edit/react/pin, threads, channel discovery — and drain the feedback queue: people run /ask and /feedback slash commands in Discord, which queue persistently; use list_feedback / wait_for_feedback to pick items up, claim_feedback, then answer_feedback to reply in Discord and resolve_feedback to close. The bot token is never available to tools; the default channel is the one the user configured.",
       })
       for (const tool of tools) {
         editor.add({

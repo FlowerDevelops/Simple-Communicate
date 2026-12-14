@@ -12,6 +12,7 @@ import {
   Events,
   GatewayIntentBits,
   Partials,
+  SlashCommandBuilder,
   StringSelectMenuBuilder,
   ChannelType,
 } from "discord.js"
@@ -30,6 +31,16 @@ import type {
 } from "discord.js"
 import { authorAllowed, redactSecrets, sanitizeError, SETUP_HINT } from "./config.ts"
 import type { ResolvedConfig } from "./config.ts"
+import {
+  FEEDBACK_KINDS,
+  FeedbackQueue,
+  createFileFeedbackStore,
+  formatAge,
+  isTerminalStatus,
+  normalizeFeedbackKind,
+  parseFeedbackId,
+} from "./feedback.ts"
+import type { EnqueueFeedbackInput, FeedbackItem, FeedbackKind, FeedbackStatusFilter } from "./feedback.ts"
 
 export const DISCORD_MESSAGE_LIMIT = 2000
 export const DEFAULT_TIMEOUT_SECONDS = 300
@@ -108,6 +119,126 @@ export function normalizeChannelName(name: string): string {
 
 export function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands: the human -> AI feedback/questions entry point
+// ---------------------------------------------------------------------------
+
+export const FEEDBACK_BUTTON_DONE_PREFIX = "scfb:done:"
+export const FEEDBACK_BUTTON_DISMISS_PREFIX = "scfb:dismiss:"
+
+export const FEEDBACK_KIND_LABELS: Record<FeedbackKind, string> = {
+  question: "Question",
+  bug: "Bug report",
+  idea: "Idea",
+  praise: "Praise",
+  other: "Feedback",
+}
+
+const FEEDBACK_STATUS_LABELS: Record<string, string> = {
+  queued: "📥 Queued for the AI",
+  in_progress: "🔧 With the AI — being worked on",
+  answered: "💬 Answered — awaiting your ✓",
+  resolved: "✅ Done",
+  dismissed: "🗑️ Dismissed",
+}
+
+export interface SlashCommandDefinition {
+  name: string
+  toJSON: () => ReturnType<SlashCommandBuilder["toJSON"]>
+}
+
+const PRIVATE_OPTION_DESCRIPTION = "Only you + the AI: acknowledgement is ephemeral and the answer arrives by DM."
+
+/** The Discord application commands people use to reach the AI. Built fresh so registration/tests share one definition. */
+export function buildSlashCommands(): SlashCommandDefinition[] {
+  const commands: SlashCommandDefinition[] = [
+    new SlashCommandBuilder()
+      .setName("ask")
+      .setDescription("Ask the AI a question — it is queued and the AI answers here")
+      .addStringOption((o) => o.setName("question").setDescription("Your question for the AI").setRequired(true).setMaxLength(1000))
+      .addBooleanOption((o) => o.setName("private").setDescription(PRIVATE_OPTION_DESCRIPTION)) as SlashCommandDefinition,
+    new SlashCommandBuilder()
+      .setName("feedback")
+      .setDescription("Send feedback to the AI — queued for the AI to read and act on")
+      .addStringOption((o) => o.setName("message").setDescription("What you want to tell the AI").setRequired(true).setMaxLength(1000))
+      .addStringOption((o) =>
+        o
+          .setName("kind")
+          .setDescription("What kind of feedback (default: other)")
+          .addChoices(
+            { name: "🐛 Bug report", value: "bug" },
+            { name: "💡 Idea", value: "idea" },
+            { name: "👍 Praise", value: "praise" },
+            { name: "📝 Other", value: "other" },
+          ),
+      )
+      .addBooleanOption((o) => o.setName("private").setDescription(PRIVATE_OPTION_DESCRIPTION)) as SlashCommandDefinition,
+    new SlashCommandBuilder().setName("queue").setDescription("Show feedback/questions waiting for the AI"),
+    new SlashCommandBuilder()
+      .setName("feedback-status")
+      .setDescription("Check one queued feedback/question by its number, e.g. 42")
+      .addStringOption((o) => o.setName("id").setDescription("Queue number, e.g. 42").setRequired(true)),
+    new SlashCommandBuilder()
+      .setName("feedback-done")
+      .setDescription("Mark a feedback/question resolved, e.g. after the AI answered it")
+      .addStringOption((o) => o.setName("id").setDescription("Queue number, e.g. 42").setRequired(true))
+      .addStringOption((o) => o.setName("note").setDescription("Optional closing note").setMaxLength(500)),
+    new SlashCommandBuilder()
+      .setName("feedback-dismiss")
+      .setDescription("Dismiss a queued feedback/question the AI no longer needs")
+      .addStringOption((o) => o.setName("id").setDescription("Queue number, e.g. 42").setRequired(true))
+      .addStringOption((o) => o.setName("reason").setDescription("Optional reason").setMaxLength(500)),
+    new SlashCommandBuilder().setName("feedback-help").setDescription("How /ask and /feedback queueing for the AI works"),
+  ]
+  return commands
+}
+
+export const FEEDBACK_COMMAND_NAMES: readonly string[] = buildSlashCommands().map((b) => b.name)
+
+/** Reduce a command (builder JSON or Discord's fetched copy) to the fields we set, for change detection. */
+export function normalizeSlashCommandData(command: unknown): unknown {
+  const c = (command ?? {}) as Record<string, any>
+  const options = Array.isArray(c.options)
+    ? c.options.map((raw: any) => {
+        const o = (raw ?? {}) as Record<string, any>
+        return {
+          type: o.type ?? null,
+          name: o.name ?? null,
+          description: o.description ?? "",
+          required: Boolean(o.required),
+          autocomplete: Boolean(o.autocomplete),
+          max_length: o.max_length ?? o.maxLength ?? null,
+          min_length: o.min_length ?? o.minLength ?? null,
+          choices: Array.isArray(o.choices) ? o.choices.map((ch: any) => ({ name: ch?.name ?? null, value: ch?.value ?? null })) : [],
+        }
+      })
+    : []
+  return { name: c.name ?? null, description: c.description ?? "", type: c.type ?? 1, options }
+}
+
+/** True when Discord already has exactly the commands we would register (avoids burning PUT quota on every reload). */
+export function sameSlashCommandSet(existing: unknown[], desired: unknown[]): boolean {
+  const norm = (list: unknown[]) =>
+    list.map((c) => JSON.stringify(normalizeSlashCommandData(c))).sort()
+  const a = norm(existing)
+  const b = norm(desired)
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
+/** The messages answer_feedback sends for an item: header + chunked answer + a close-the-loop footer. */
+export function buildAnswerChunks(item: Pick<FeedbackItem, "id" | "kind" | "text">, answer: string): string[] {
+  const label = FEEDBACK_KIND_LABELS[item.kind] ?? "Feedback"
+  const chunks = chunkText(`🤖 **Answer to your ${label.toLowerCase()} #${item.id}**\n\n${answer.trim()}`)
+  const footer = `\n\n—\nSatisfied? Close the loop with \`/feedback-done ${item.id}\` (or the Done button on the original card).`
+  const last = chunks[chunks.length - 1] ?? ""
+  if (last.length + footer.length <= DISCORD_MESSAGE_LIMIT) {
+    chunks[chunks.length - 1] = `${last}${footer}`
+  } else {
+    chunks.push(footer.trim())
+  }
+  return chunks
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +337,8 @@ interface Waiter {
 
 export class DiscordCommunicateService {
   readonly config: ResolvedConfig
+  /** Persistent queue of Discord-submitted feedback/questions (survives restarts; see feedback.ts). */
+  readonly feedback: FeedbackQueue
   private client: Client | null = null
   private connectPromise: Promise<Client> | null = null
   private buffer: BufferedMessage[] = []
@@ -214,6 +347,14 @@ export class DiscordCommunicateService {
 
   constructor(config: ResolvedConfig) {
     this.config = config
+    this.feedback = new FeedbackQueue(createFileFeedbackStore(config.queueFile), {
+      onPersistError: (error) => {
+        console.error(`[simple-communicate] Could not persist the feedback queue to ${config.queueFile}: ${sanitizeError(error, config.token)}`)
+      },
+    })
+    if (this.feedback.loadError) {
+      console.error(`[simple-communicate] Feedback queue: ${this.feedback.loadError} (${config.queueFile})`)
+    }
   }
 
   // -- connection -----------------------------------------------------------
@@ -243,6 +384,19 @@ export class DiscordCommunicateService {
       client.on(Events.MessageCreate, (message) => {
         this.handleIncomingMessage(message)
       })
+      if (this.config.slashCommandsEnabled) {
+        client.on(Events.InteractionCreate, (interaction) => {
+          void this.handleInteraction(interaction).catch((error) => {
+            console.error(`[simple-communicate] Slash command handling failed: ${sanitizeError(error, token)}`)
+          })
+        })
+        client.on(Events.GuildCreate, (guild) => {
+          if (this.config.slashCommandScope === "global") return
+          void this.registerSlashCommandsForGuild(client, guild).catch((error) => {
+            console.error(`[simple-communicate] Slash command registration failed for a new guild: ${sanitizeError(error, token)}`)
+          })
+        })
+      }
       try {
         await client.login(token)
       } catch (error) {
@@ -257,6 +411,12 @@ export class DiscordCommunicateService {
         )
       }
       this.client = client
+      if (this.config.slashCommandsEnabled) {
+        // Fire-and-forget: tools stay usable while Discord propagates registrations.
+        void this.registerSlashCommands(client).catch((error) => {
+          console.error(`[simple-communicate] Slash command registration failed: ${sanitizeError(error, token)}`)
+        })
+      }
       return client
     })()
 
@@ -270,6 +430,7 @@ export class DiscordCommunicateService {
 
   async destroy(): Promise<void> {
     this.destroyed = true
+    this.feedback.destroy()
     for (const waiter of this.waiters) {
       clearTimeout(waiter.timer)
       if (waiter.onAbort) waiter.onAbort()
@@ -461,6 +622,13 @@ export class DiscordCommunicateService {
       defaultChannelName: this.config.defaultChannelName ?? null,
       pingUserConfigured: Boolean(this.config.pingUserId),
       allowUserIds: this.config.allowUserIds,
+      feedback: {
+        ...this.feedback.counts(),
+        queueFile: this.config.queueFile,
+        slashCommandsEnabled: this.config.slashCommandsEnabled,
+        slashCommandScope: this.config.slashCommandScope,
+        ...(this.feedback.loadError ? { loadError: this.feedback.loadError } : {}),
+      },
       connected: false,
     }
     if (!this.config.hasToken) {
@@ -986,6 +1154,429 @@ export class DiscordCommunicateService {
       ...(missing ? { missing } : {}),
       ...(timedOut ? { timedOut } : {}),
       ...(aborted ? { aborted } : {}),
+    }
+  }
+
+  // -- feedback queue: slash commands in, answers back out --------------------------
+  //
+  // Humans run /ask and /feedback in Discord; submissions are acknowledged in
+  // Discord and persisted to the queue (feedback.ts). The AI drains the queue
+  // with list/wait/claim tools and closes the loop with answer_feedback,
+  // which posts the reply back to the same channel (or by DM when private).
+
+  private feedbackRefusal(): string {
+    return "⛔ Only users on the owner's allow-list can leave feedback/questions for the AI here. (If that is you, check `allowUserIds` in the plugin config — see discord_status.)"
+  }
+
+  private canUseFeedback(userId: string, isBot: boolean): boolean {
+    return authorAllowed(userId, isBot, this.config.allowUserIds)
+  }
+
+  /** Queue a submission (authorisation + validation live here so tools/tests share the slash path). */
+  submitFeedback(input: EnqueueFeedbackInput): FeedbackItem {
+    if (!authorAllowed(input.authorId, false, this.config.allowUserIds)) {
+      throw new Error("Only allow-listed Discord users can queue feedback/questions for the AI (the owner configured allowUserIds — see discord_status).")
+    }
+    return this.feedback.enqueue(input)
+  }
+
+  listFeedback(input: { status?: FeedbackStatusFilter; kind?: FeedbackKind; channelId?: string; authorId?: string; limit?: number } = {}): {
+    items: FeedbackItem[]
+    counts: ReturnType<FeedbackQueue["counts"]>
+  } {
+    if (input.kind && !(FEEDBACK_KINDS as readonly string[]).includes(input.kind)) {
+      throw new Error(`Unknown feedback kind "${input.kind}". Use one of: ${FEEDBACK_KINDS.join(", ")}.`)
+    }
+    if (
+      input.status &&
+      !(["queued", "in_progress", "answered", "resolved", "dismissed", "pending", "all"] as readonly string[]).includes(input.status)
+    ) {
+      throw new Error(`Unknown feedback status "${input.status}". Use queued|in_progress|answered|resolved|dismissed|pending|all.`)
+    }
+    return this.feedback.list({
+      status: input.status ?? "queued",
+      kind: input.kind,
+      channelId: input.channelId,
+      authorId: input.authorId,
+      limit: input.limit ?? 20,
+    })
+  }
+
+  getFeedback(id: number | string): FeedbackItem {
+    return this.feedback.get(id)
+  }
+
+  claimFeedback(input: { id?: number | string; kind?: FeedbackKind; channelId?: string } = {}): FeedbackItem {
+    if (input.kind && !(FEEDBACK_KINDS as readonly string[]).includes(input.kind)) {
+      throw new Error(`Unknown feedback kind "${input.kind}". Use one of: ${FEEDBACK_KINDS.join(", ")}.`)
+    }
+    return this.feedback.claim(input.id, { kind: input.kind, channelId: input.channelId })
+  }
+
+  async waitForFeedback(input: { kind?: FeedbackKind; channelId?: string; timeoutSeconds?: number; claim?: boolean; signal?: AbortSignal } = {}): Promise<{
+    received: boolean
+    timedOut?: boolean
+    aborted?: boolean
+    item?: FeedbackItem
+    counts: ReturnType<FeedbackQueue["counts"]>
+  }> {
+    if (input.kind && !(FEEDBACK_KINDS as readonly string[]).includes(input.kind)) {
+      throw new Error(`Unknown feedback kind "${input.kind}". Use one of: ${FEEDBACK_KINDS.join(", ")}.`)
+    }
+    const item = await this.feedback.waitForNext(
+      { kind: input.kind, channelId: input.channelId },
+      { timeoutMs: clampTimeoutSeconds(input.timeoutSeconds) * 1000, signal: input.signal, claim: input.claim ?? true },
+    )
+    if (!item) {
+      return { received: false, timedOut: !input.signal?.aborted, aborted: Boolean(input.signal?.aborted), counts: this.feedback.counts() }
+    }
+    return { received: true, item, counts: this.feedback.counts() }
+  }
+
+  /** Post the AI's answer back in Discord (reply to the ack card, or DM when private), then mark the item answered. */
+  async answerFeedback(
+    idInput: number | string,
+    answerText: string,
+    _opts: { signal?: AbortSignal } = {},
+  ): Promise<{ item: FeedbackItem; delivery: "channel" | "dm"; messageIds: string[] }> {
+    void _opts
+    const item = this.feedback.get(idInput)
+    if (isTerminalStatus(item.status)) {
+      throw new Error(`Feedback #${item.id} is already ${item.status}; it cannot be (re-)answered. See discord_get_feedback for its history.`)
+    }
+    if (!answerText?.trim()) throw new Error(`Cannot answer feedback #${item.id} with an empty answer.`)
+
+    const chunks = buildAnswerChunks(item, answerText)
+    const channel = await this.resolveChannel(item.channelId)
+    const messageIds: string[] = []
+    let delivery: "channel" | "dm" = "channel"
+    let deliveryChannelId = channel.id
+
+    if (item.isPrivate) {
+      delivery = "dm"
+      let user
+      try {
+        user = await this.requireClient().users.fetch(item.authorId)
+      } catch (error) {
+        throw new Error(
+          `Could not fetch the author of #${item.id} to DM the answer. The item stays ${item.status} — fix the problem and call discord_answer_feedback again. (${sanitizeError(error, this.config.token)})`,
+        )
+      }
+      for (const chunk of chunks) {
+        let sent
+        try {
+          sent = await user.send({ content: chunk, allowedMentions: { parse: [] } })
+        } catch (error) {
+          throw new Error(
+            `Could not DM the answer for #${item.id} (their DMs may be closed). The item stays ${item.status} — ask them to open DMs or re-submit publicly, then call discord_answer_feedback again. (${sanitizeError(error, this.config.token)})`,
+          )
+        }
+        messageIds.push(sent.id)
+        deliveryChannelId = sent.channelId
+      }
+    } else {
+      const ack = item.sourceMessageId ? await channel.messages.fetch(item.sourceMessageId).catch(() => null) : null
+      for (let i = 0; i < chunks.length; i++) {
+        const isFirst = i === 0
+        const content = isFirst && !ack ? `<@${item.authorId}> ${chunks[i]}` : chunks[i]!
+        const sent = await channel.send({
+          content,
+          reply: isFirst && ack ? { messageReference: ack.id, failIfNotExists: false } : undefined,
+          allowedMentions: isFirst && ack ? { repliedUser: true } : isFirst ? { users: [item.authorId] } : { parse: [] },
+        })
+        messageIds.push(sent.id)
+        deliveryChannelId = sent.channelId
+      }
+    }
+
+    const recorded = this.feedback.answer(
+      item.id,
+      { text: answerText, delivery, channelId: deliveryChannelId, messageId: messageIds[messageIds.length - 1] },
+      "ai",
+    )
+    return { item: recorded, delivery, messageIds }
+  }
+
+  resolveFeedback(id: number | string, opts: { dismissed?: boolean; note?: string } = {}): FeedbackItem {
+    return this.feedback.resolve(id, { by: "ai", note: opts.note, dismissed: opts.dismissed })
+  }
+
+  // -- slash command registration --------------------------------------------------
+
+  private async registerSlashCommandsForGuild(client: Client, guild: Guild): Promise<"updated" | "unchanged"> {
+    void client
+    const desired = buildSlashCommands().map((b) => b.toJSON())
+    const existing = await guild.commands.fetch().catch(() => null)
+    if (existing && sameSlashCommandSet([...existing.values()].map((c) => c.toJSON()), desired)) return "unchanged"
+    await guild.commands.set(desired)
+    return "updated"
+  }
+
+  async registerSlashCommands(client?: Client): Promise<{ scope: string; updated: number; unchanged: number; failed: number }> {
+    const summary = { scope: this.config.slashCommandScope, updated: 0, unchanged: 0, failed: 0 }
+    const active = client ?? this.client
+    if (!active) return summary
+    const desired = buildSlashCommands().map((b) => b.toJSON())
+    const scope = this.config.slashCommandScope
+
+    if (scope === "global" || scope === "both") {
+      try {
+        if (!active.application) throw new Error("Discord application object not ready yet")
+        const existing = await active.application.commands.fetch().catch(() => null)
+        if (existing && sameSlashCommandSet([...existing.values()].map((c) => c.toJSON()), desired)) {
+          summary.unchanged++
+        } else {
+          await active.application.commands.set(desired)
+          summary.updated++
+        }
+      } catch (error) {
+        summary.failed++
+        console.error(`[simple-communicate] Global slash command registration failed: ${sanitizeError(error, this.config.token)}`)
+      }
+    }
+
+    if (scope === "guild" || scope === "both") {
+      for (const guildId of [...active.guilds.cache.keys()]) {
+        try {
+          const guild = active.guilds.cache.get(guildId) ?? (await active.guilds.fetch(guildId).catch(() => null))
+          if (!guild) {
+            summary.failed++
+            continue
+          }
+          const result = await this.registerSlashCommandsForGuild(active, guild)
+          if (result === "updated") summary.updated++
+          else summary.unchanged++
+        } catch (error) {
+          summary.failed++
+          console.error(`[simple-communicate] Slash registration failed for guild ${guildId}: ${sanitizeError(error, this.config.token)}`)
+        }
+      }
+    }
+
+    console.log(
+      `[simple-communicate] Slash commands ready (${scope} scope): ${summary.updated} updated, ${summary.unchanged} already current, ${summary.failed} failed. Try /ask in Discord.`,
+    )
+    return summary
+  }
+
+  // -- slash interaction handling ----------------------------------------------------
+
+  private buildFeedbackEmbed(item: FeedbackItem): EmbedBuilder {
+    const emoji: Record<FeedbackKind, string> = { question: "❓", bug: "🐛", idea: "💡", praise: "👍", other: "📝" }
+    const colors: Record<string, number> = { queued: 0x5865f2, in_progress: 0xfee75c, answered: 0x57f287, resolved: 0x57f287, dismissed: 0x95a5a6 }
+    const embed = new EmbedBuilder()
+      .setTitle(truncate(`${emoji[item.kind] ?? "📝"} ${FEEDBACK_KIND_LABELS[item.kind] ?? "Feedback"} #${item.id}`, 256))
+      .setDescription(truncate(item.text, 1024))
+      .setColor(colors[item.status] ?? 0x5865f2)
+      .setTimestamp(new Date(item.createdAt))
+      .setFields(
+        { name: "Status", value: FEEDBACK_STATUS_LABELS[item.status] ?? item.status, inline: true },
+        { name: "From", value: `<@${item.authorId}>`, inline: true },
+        { name: "Queued", value: formatAge(item.createdAt), inline: true },
+      )
+    if (item.answer) {
+      embed.setFooter({ text: `Answered ${formatAge(item.answer.at ?? item.updatedAt)} — mark /feedback-done ${item.id} when satisfied.` })
+    } else if (item.resolution) {
+      embed.setFooter({ text: truncate(`Closed (${item.status}) by ${item.resolution.by}${item.resolution.note ? `: ${item.resolution.note}` : ""}`, 2048) })
+    } else if (item.isPrivate) {
+      embed.setFooter({ text: "Private submission — the AI's answer will arrive by DM." })
+    } else {
+      embed.setFooter({ text: `The AI picks queued items up from the queue — no need to wait in this chat. Close with /feedback-done ${item.id}.` })
+    }
+    return embed
+  }
+
+  private feedbackButtons(itemId: number): ActionRowBuilder<ButtonBuilder> {
+    return new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`${FEEDBACK_BUTTON_DONE_PREFIX}${itemId}`).setLabel("Done").setEmoji("✅").setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`${FEEDBACK_BUTTON_DISMISS_PREFIX}${itemId}`).setLabel("Dismiss").setEmoji("🗑️").setStyle(ButtonStyle.Secondary),
+    )
+  }
+
+  private async refreshAckMessage(item: FeedbackItem): Promise<void> {
+    if (item.isPrivate || !item.sourceMessageId) return
+    try {
+      const channel = await this.resolveChannel(item.channelId)
+      const message = await channel.messages.fetch(item.sourceMessageId).catch(() => null)
+      await message?.edit({ embeds: [this.buildFeedbackEmbed(item)], components: [] }).catch(() => undefined)
+    } catch {
+      /* the ack card may be gone; the queue state still counts */
+    }
+  }
+
+  async handleInteraction(interaction: Interaction): Promise<void> {
+    if (interaction.isButton()) {
+      await this.handleFeedbackButton(interaction)
+      return
+    }
+    if (!interaction.isChatInputCommand()) return
+    if (interaction.user.bot) return
+    try {
+      switch (interaction.commandName) {
+        case "ask":
+        case "feedback":
+          await this.handleFeedbackSubmission(interaction)
+          break
+        case "queue":
+          await this.handleQueueCommand(interaction)
+          break
+        case "feedback-status":
+          await this.handleFeedbackStatusCommand(interaction)
+          break
+        case "feedback-done":
+          await this.handleFeedbackCloseCommand(interaction, false)
+          break
+        case "feedback-dismiss":
+          await this.handleFeedbackCloseCommand(interaction, true)
+          break
+        case "feedback-help":
+          await interaction.reply({ embeds: [this.buildFeedbackHelpEmbed()], ephemeral: true })
+          break
+        default:
+          return
+      }
+    } catch (error) {
+      const message = truncate(sanitizeError(error, this.config.token), 500)
+      try {
+        if (interaction.replied || interaction.deferred) {
+          await interaction.followUp({ content: `⚠️ ${message}`, ephemeral: true })
+        } else {
+          await interaction.reply({ content: `⚠️ ${message}`, ephemeral: true })
+        }
+      } catch {
+        /* interaction token expired (3s window); the caller logs the original error */
+      }
+    }
+  }
+
+  private buildFeedbackHelpEmbed(): EmbedBuilder {
+    return new EmbedBuilder()
+      .setTitle("📥 Feedback & questions for the AI")
+      .setColor(0x5865f2)
+      .setDescription(
+        [
+          "**`/ask <question>`** — ask the AI something; it is queued and answered here (or by DM with `private:true`).",
+          "**`/feedback <message>`** — send feedback (bug / idea / praise) to the AI; also queued.",
+          "**`/queue`** — see what is waiting for the AI.",
+          "**`/feedback-status 42`** — check one item by its queue number.",
+          "**`/feedback-done 42`** / the ✅ button — close an item once the AI has dealt with it.",
+          "**`/feedback-dismiss 42`** — dismiss an item that no longer matters.",
+          "",
+          "Queued items are saved on disk, so they survive the AI being busy or OpenCode restarting. The AI picks them up with its Discord tools, works on them, and posts the answer back in this conversation.",
+        ].join("\n"),
+      )
+      .setFooter({ text: "Only allow-listed users (if configured) can submit or manage items." })
+  }
+
+  private async handleFeedbackSubmission(interaction: ChatInputCommandInteraction): Promise<void> {
+    const user = interaction.user
+    if (!this.canUseFeedback(user.id, user.bot)) {
+      await interaction.reply({ content: this.feedbackRefusal(), ephemeral: true })
+      return
+    }
+    const isAsk = interaction.commandName === "ask"
+    const text = interaction.options.getString(isAsk ? "question" : "message", true) ?? ""
+    const kind: FeedbackKind = isAsk ? "question" : normalizeFeedbackKind(interaction.options.getString("kind"))
+    const isPrivate = interaction.options.getBoolean("private") ?? false
+    if (!interaction.channelId) throw new Error("This command was used outside a channel the bot can reply in.")
+    const item = this.submitFeedback({
+      kind,
+      text,
+      authorId: user.id,
+      authorName: user.tag,
+      channelId: interaction.channelId,
+      guildId: interaction.guildId ?? undefined,
+      isPrivate,
+    })
+    const embed = this.buildFeedbackEmbed(item)
+    await interaction.reply(
+      isPrivate
+        ? { embeds: [embed], ephemeral: true }
+        : { embeds: [embed], components: [this.feedbackButtons(item.id)] },
+    )
+    const ack = await interaction.fetchReply().catch(() => null)
+    if (ack) this.feedback.attachSourceMessage(item.id, ack.id, ack.url)
+  }
+
+  private async handleQueueCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    if (!this.canUseFeedback(interaction.user.id, interaction.user.bot)) {
+      await interaction.reply({ content: this.feedbackRefusal(), ephemeral: true })
+      return
+    }
+    const { items, counts } = this.feedback.list({ status: "pending" })
+    const description =
+      items.length === 0
+        ? "🎉 Nothing is waiting — the AI has seen everything."
+        : items
+            .slice(0, 10)
+            .map((i) => `#${i.id} **${FEEDBACK_KIND_LABELS[i.kind].toLowerCase()}** (${i.status}) — “${truncate(i.text.replace(/\n/g, " "), 80)}” — <@${i.authorId}> · ${formatAge(i.createdAt)}`)
+            .join("\n") + (items.length > 10 ? `\n…plus ${items.length - 10} more` : "")
+    const embed = new EmbedBuilder()
+      .setTitle("📥 Feedback queue")
+      .setColor(0x5865f2)
+      .setDescription(truncate(description, 4096))
+      .setFields(
+        { name: "Queued", value: String(counts.queued), inline: true },
+        { name: "With the AI", value: String(counts.in_progress), inline: true },
+        { name: "Answered", value: String(counts.answered), inline: true },
+      )
+      .setFooter({ text: "Items stay here until the AI answers them and they are marked done/dismissed." })
+    await interaction.reply({ embeds: [embed], ephemeral: true })
+  }
+
+  private async handleFeedbackStatusCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    if (!this.canUseFeedback(interaction.user.id, interaction.user.bot)) {
+      await interaction.reply({ content: this.feedbackRefusal(), ephemeral: true })
+      return
+    }
+    const item = this.feedback.get(interaction.options.getString("id", true) ?? "")
+    const embed = this.buildFeedbackEmbed(item)
+    if (item.answer) embed.addFields({ name: "AI answer", value: truncate(item.answer.text, 1024), inline: false })
+    if (item.resolution) {
+      embed.addFields({
+        name: "Closed",
+        value: truncate(`${item.status} by ${item.resolution.by}${item.resolution.note ? ` — ${item.resolution.note}` : ""}`, 1024),
+        inline: false,
+      })
+    }
+    await interaction.reply({ embeds: [embed], ephemeral: true })
+  }
+
+  private async handleFeedbackCloseCommand(interaction: ChatInputCommandInteraction, dismissed: boolean): Promise<void> {
+    if (!this.canUseFeedback(interaction.user.id, interaction.user.bot)) {
+      await interaction.reply({ content: this.feedbackRefusal(), ephemeral: true })
+      return
+    }
+    const note = interaction.options.getString(dismissed ? "reason" : "note") ?? undefined
+    const item = this.feedback.resolve(interaction.options.getString("id", true) ?? "", {
+      by: `user:${interaction.user.id}`,
+      note,
+      dismissed,
+    })
+    await interaction.reply({
+      content: dismissed ? `🗑️ #${item.id} dismissed.` : `✅ #${item.id} marked done — thanks!`,
+      ephemeral: true,
+    })
+    await this.refreshAckMessage(item)
+  }
+
+  private async handleFeedbackButton(interaction: ButtonInteraction): Promise<void> {
+    const customId = interaction.customId
+    const dismissed = customId.startsWith(FEEDBACK_BUTTON_DISMISS_PREFIX)
+    const done = customId.startsWith(FEEDBACK_BUTTON_DONE_PREFIX)
+    if (!dismissed && !done) return
+    if (interaction.user.bot) return
+    if (!this.canUseFeedback(interaction.user.id, interaction.user.bot)) {
+      await interaction.reply({ content: this.feedbackRefusal(), ephemeral: true }).catch(() => undefined)
+      return
+    }
+    const ref = customId.slice(dismissed ? FEEDBACK_BUTTON_DISMISS_PREFIX.length : FEEDBACK_BUTTON_DONE_PREFIX.length)
+    try {
+      const item = this.feedback.resolve(ref, { by: `user:${interaction.user.id}`, dismissed })
+      await interaction.update({ embeds: [this.buildFeedbackEmbed(item)], components: [] })
+    } catch (error) {
+      const message = truncate(sanitizeError(error, this.config.token), 500)
+      await interaction.reply({ content: `ℹ️ ${message}`, ephemeral: true }).catch(() => undefined)
     }
   }
 

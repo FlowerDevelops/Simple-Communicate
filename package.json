@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "setup": "node setup.mjs",
-    "test": "node --test test/config.test.mjs test/service.test.mjs",
+    "test": "node --test test/config.test.mjs test/service.test.mjs test/feedback.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [

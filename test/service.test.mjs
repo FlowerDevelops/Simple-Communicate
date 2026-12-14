@@ -1,6 +1,19 @@
 import assert from "node:assert/strict"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
-import { chunkArray, chunkText, clampTimeoutSeconds, normalizeChannelName, parseColor, truncate } from "../src/service.ts"
+import {
+  buildAnswerChunks,
+  buildSlashCommands,
+  chunkArray,
+  chunkText,
+  clampTimeoutSeconds,
+  normalizeChannelName,
+  parseColor,
+  sameSlashCommandSet,
+  truncate,
+} from "../src/service.ts"
 import { DiscordCommunicateService } from "../src/service.ts"
 import { resolveConfig } from "../src/config.ts"
 
@@ -115,6 +128,96 @@ test("waiter times out (min clamp applies in real calls; here we abort)", async 
   const waiting = svc.waitForBufferedMessage("c", { timeoutSeconds: 30, signal: controller.signal })
   controller.abort()
   assert.equal(await waiting, null)
+})
+
+function serviceWithQueue(allowUserIds = []) {
+  const queueFile = join(mkdtempSync(join(tmpdir(), "sc-svc-queue-")), "queue.json")
+  const cfg = resolveConfig(
+    { allowUserIds, queueFile },
+    { env: {}, home: "/home/test", readTextFile: () => undefined, fileExists: () => false },
+  )
+  return new DiscordCommunicateService(cfg)
+}
+
+const submission = (overrides = {}) => ({
+  kind: "question",
+  text: "Will it rain?",
+  authorId: "u1",
+  authorName: "sam",
+  channelId: "chan-1",
+  ...overrides,
+})
+
+test("slash command definitions cover the whole feedback loop", () => {
+  const commands = buildSlashCommands()
+  assert.deepEqual(
+    commands.map((c) => c.name),
+    ["ask", "feedback", "queue", "feedback-status", "feedback-done", "feedback-dismiss", "feedback-help"],
+  )
+  const json = Object.fromEntries(commands.map((c) => [c.name, c.toJSON()]))
+  const askOpts = Object.fromEntries(json.ask.options.map((o) => [o.name, o]))
+  assert.equal(askOpts.question.required, true)
+  assert.equal(askOpts.question.max_length, 1000)
+  assert.equal(askOpts.private.type, 5) // boolean
+  const fbOpts = Object.fromEntries(json.feedback.options.map((o) => [o.name, o]))
+  assert.deepEqual(fbOpts.kind.choices.map((c) => c.value), ["bug", "idea", "praise", "other"])
+  assert.equal(json["feedback-done"].options[0].required, true)
+  for (const c of commands) {
+    assert.ok(c.toJSON().description.length <= 100, `${c.name} description too long for Discord`)
+  }
+})
+
+test("sameSlashCommandSet detects unchanged registrations and real changes", () => {
+  const desired = buildSlashCommands().map((c) => c.toJSON())
+  assert.equal(sameSlashCommandSet(desired, buildSlashCommands().map((c) => c.toJSON())), true)
+  assert.equal(sameSlashCommandSet([], desired), false)
+  const tweaked = JSON.parse(JSON.stringify(desired))
+  tweaked[0].description = "something else"
+  assert.equal(sameSlashCommandSet(tweaked, desired), false)
+})
+
+test("buildAnswerChunks keeps Discord's limit, names the item, and invites closing the loop", () => {
+  const item = { id: 7, kind: "question", text: "Will it rain?" }
+  const short = buildAnswerChunks(item, "Yes, later today.")
+  assert.equal(short.length, 1)
+  assert.match(short[0], /Answer to your question #7/)
+  assert.match(short[0], /\/feedback-done 7/)
+  const long = buildAnswerChunks(item, "word ".repeat(1200))
+  assert.ok(long.length > 2)
+  for (const chunk of long) assert.ok(chunk.length <= 2000, `chunk too long: ${chunk.length}`)
+})
+
+test("submitFeedback queues for allowed users and rejects strangers when an allow-list is set", async () => {
+  const open = serviceWithQueue()
+  const item = open.submitFeedback(submission())
+  assert.equal(item.status, "queued")
+  assert.equal(open.feedback.get(1).text, "Will it rain?")
+  assert.throws(() => open.submitFeedback(submission({ text: "" })), /empty/)
+
+  const restricted = serviceWithQueue(["owner-1"])
+  assert.throws(() => restricted.submitFeedback(submission({ authorId: "stranger" })), /allow-listed/)
+  assert.equal(restricted.submitFeedback(submission({ authorId: "owner-1" })).status, "queued")
+
+  // status surfaces the queue even with no token configured (no connection attempt)
+  const status = await restricted.status()
+  assert.equal(status.feedback.queued, 1)
+  assert.equal(status.feedback.pending, 1)
+  await open.destroy()
+  await restricted.destroy()
+})
+
+test("service claim/list/wait cooperate over the queue", async () => {
+  const svc = serviceWithQueue()
+  svc.submitFeedback(submission())
+  svc.submitFeedback(submission({ kind: "bug", text: "broken thing" }))
+  assert.deepEqual(svc.listFeedback().items.map((i) => i.id), [1, 2])
+  assert.equal(svc.claimFeedback({ kind: "bug" }).id, 2)
+  const waited = await svc.waitForFeedback({ timeoutSeconds: 5 })
+  assert.equal(waited.received, true)
+  assert.equal(waited.item.id, 1)
+  assert.equal(waited.item.status, "in_progress")
+  assert.equal(svc.getFeedback("#1").status, "in_progress")
+  await svc.destroy()
 })
 
 test("status without a token explains setup and leaks nothing", async () => {

@@ -1,6 +1,6 @@
 # Simple Communicate
 
-An [OpenCode](https://opencode.ai) plugin that gives an AI a Discord voice: it can post updates, ask questions, run questionnaires, request approvals, send files, read replies, and more — through **your** Discord bot, in **your** chosen channel.
+An [OpenCode](https://opencode.ai) plugin that gives an AI a Discord voice: it can post updates, ask questions, run questionnaires, request approvals, send files, read replies, and more — through **your** Discord bot, in **your** chosen channel. It also works the other way: people in your Discord can run **`/ask` / `/feedback` slash commands** to queue questions and feedback for the AI, and the AI picks them up, answers back in Discord, and closes the loop (see [Feedback & questions from Discord](#feedback--questions-from-discord-slash-commands)).
 
 The bot token is the interesting part. You type it into a setup script that *you* run in a terminal. It's stored in a `0600` file **outside your workspace**, read only by the plugin process. It is never a tool argument, never in `opencode.json(c)`, never in tool results, and it's scrubbed from every error message — so the AI can talk all day without ever seeing (or being able to leak) it. See [How the token stays secret](#how-the-token-stays-secret-and-its-limits) for the honest details and limits.
 
@@ -29,8 +29,38 @@ Tools are registered in the `discord` namespace:
 | `discord_edit_message` / `discord_delete_message` | Fix or remove the bot's own messages |
 | `discord_react` / `discord_pin_message` | Emoji reactions, pin/unpin |
 | `discord_create_thread` | Start a thread for a side discussion |
+| `discord_list_feedback` | List queued `/ask` + `/feedback` submissions (peek; counts included) |
+| `discord_wait_for_feedback` | Block until the next queued submission arrives, then claim it |
+| `discord_claim_feedback` | Claim an item (`queued → in_progress`) before working on it |
+| `discord_get_feedback` | One queued item by number, with answer/resolution/history |
+| `discord_answer_feedback` | Post the AI's answer back in Discord; marks the item `answered` |
+| `discord_resolve_feedback` | Close an item (`resolved` / `dismissed`) with an optional note |
 
 Interactive tools (`ask_*`, `wait_for_reply`) block until a human answers or `timeout_seconds` elapses (default 300s, max 3600s), and return structured JSON: e.g. `ask_confirm` returns `{ "approved": true, "userId": "..." }` or `{ "approved": null, "timedOut": true }`.
+
+## Feedback & questions from Discord (slash commands)
+
+The AI isn't the only one who can start a conversation. When the plugin connects, it registers Discord **slash commands** on your bot (per-guild by default — they appear instantly; see `slashCommandScope` below). Anyone who passes the allow-list (everyone, if none is configured — strongly consider setting `allowUserIds`) can then queue work for the AI without waiting for it to ask something first:
+
+| Command | What happens |
+| --- | --- |
+| `/ask question:… [private:true]` | Queues a **question** for the AI |
+| `/feedback message:… [kind: bug\|idea\|praise\|other] [private:true]` | Queues **feedback** |
+| `/queue` | Private overview: what's waiting, counts by status |
+| `/feedback-status 42` | One item's status, answer, and closure note |
+| `/feedback-done 42` · `/feedback-dismiss 42` | Close an item (or use the ✅/🗑️ buttons on its card) |
+| `/feedback-help` | The above, in Discord |
+
+**The loop, end to end:**
+
+1. A person runs `/ask` or `/feedback`. Discord shows an acknowledgement card with the queue number (`#42`), and the submission is **persisted to a queue file outside the workspace** (`~/.config/simple-communicate/queue.json`, mode `0600`, atomic writes) — so it survives the AI being busy, OpenCode restarting, or the bot reconnecting. With `private:true` the card is ephemeral and the answer will arrive by DM instead of in-channel.
+2. The AI drains the queue: `discord_list_feedback` to peek (or `discord_status`, which reports pending counts), `discord_wait_for_feedback` to block until the next submission lands, then `discord_claim_feedback` (`queued → in_progress`). Items the AI has claimed but not finished stay visible as `in_progress` if something crashes.
+3. The AI does the work and calls `discord_answer_feedback 42 "…"`, which **posts the answer back in Discord** — as a reply to the submission's card in the same channel, or by DM for private items — and marks it `answered`. Long answers are chunked at Discord's 2000-char limit. If the DM can't be delivered (closed DMs), the tool says so and the item stays claimable for a retry; nothing is marked answered until Discord accepted the message.
+4. The submitter closes the loop with `/feedback-done 42` or the card's **✅ Done** button (🗑️ dismisses instead). Either side can also close via `discord_resolve_feedback`. Every transition is recorded on the item's timeline (`discord_get_feedback`).
+
+Honest pickup note: the plugin can't inject a prompt into an AI session that isn't running a tool call, so a submission made while no session is active is picked up on the AI's next turn (pending counts show in `discord_status`), or immediately if the AI is blocked in `discord_wait_for_feedback` — e.g. *"Wait for questions on Discord and answer them as they arrive."* The queue caps at 100 pending items and 1000 stored items (oldest resolved/dismissed are pruned first); a full queue refuses new submissions out loud instead of dropping them.
+
+Commands are visible to everyone who can use apps in the server (Discord has no per-user command ACLs), but submissions and management are enforced in the handler against `allowUserIds` — strangers get an ephemeral refusal and nothing is queued. Registration is idempotent: unchanged command sets aren't re-PUT on every reload.
 
 ## Quick start
 
@@ -97,7 +127,7 @@ npm run setup -- --check
 
 **Option C — everywhere, via symlink:** `ln -s /absolute/path/to/Simple-Communicate ~/.config/opencode/plugins/simple-communicate` — plugins under `.opencode/plugins/` (or the global `~/.config/opencode/plugins/`) load automatically.
 
-Reload OpenCode (`/reload`), then try: *"Call discord_status and tell me where your messages will go."*
+Reload OpenCode (`/reload`), then try: *"Call discord_status and tell me where your messages will go."* On connect the plugin also registers the `/ask` + `/feedback` slash commands on your bot — try `/feedback-help` in Discord right after reloading.
 
 ## How the token stays secret (and its limits)
 
@@ -130,6 +160,9 @@ All non-secret. Precedence: plugin options > environment > `config.json` written
 | `defaultChannelName` | `defaultChannelName` / `SIMPLE_COMMUNICATE_CHANNEL_NAME` | Fallback: resolve the default channel by name across the bot's guilds. Ambiguous names error with the matching IDs. |
 | `pingUserId` | `pingUserId` / `SIMPLE_COMMUNICATE_PING_USER_ID` | User pinged by `urgent` updates (or any update with `ping: true`). |
 | `allowUserIds` | `allowUserIds` / `SIMPLE_COMMUNICATE_ALLOW_USER_IDS` | If set, only these users' replies/clicks count as answers. Strongly recommended. |
+| `queueFile` | `queueFile` / `SIMPLE_COMMUNICATE_QUEUE_FILE` | Where queued `/ask` + `/feedback` submissions persist (default `~/.config/simple-communicate/queue.json`, mode `0600`). Delete the file to reset the queue. |
+| `slashCommandScope` | `slashCommandScope` / `SIMPLE_COMMUNICATE_SLASH_SCOPE` | Where to register slash commands: `guild` (default — per-server, appears **instantly**), `global` (once for all servers/DMs, can take ~1h to propagate), or `both`. |
+| `slashCommandsEnabled` | `slashCommandsEnabled` / `SIMPLE_COMMUNICATE_SLASH_COMMANDS` | Set `false`/`0` to disable slash-command registration/handling entirely (e.g. if another bot owns those names). |
 | `tokenFile` | `tokenFile` / `SIMPLE_COMMUNICATE_TOKEN_FILE` | Alternate token file location (default `~/.config/simple-communicate/token.txt`). Non-secret path only. |
 | `configFile` | `configFile` / `SIMPLE_COMMUNICATE_CONFIG_FILE` | Alternate location of the setup-written JSON config. |
 
@@ -142,17 +175,19 @@ Env-only: `SIMPLE_COMMUNICATE_DISCORD_TOKEN` or `DISCORD_BOT_TOKEN` (plugin proc
 - *"DM me the link to the build artifact file, then wait for my reply on Discord."* → the AI uses `discord_send_file` + `discord_wait_for_reply`.
 - *"Read the last 20 messages in the Discord channel and summarize what people asked for."*
 - *"Create a Discord poll: 'Ship Friday or Monday?', read results in an hour."* (the AI will check back with `discord_poll_results`.)
+- *"Wait for questions/feedback on Discord with discord_wait_for_feedback, and answer each one with discord_answer_feedback."* → then anyone can run `/ask …` in Discord and get a queued answer back.
+- *"Check discord_list_feedback — if anyone queued feedback, work through it, answer each item, and tell me what you did."*
 
 ## Development
 
 ```sh
 npm install
-npm test          # unit tests: config/token handling, redaction, chunking, waiters
+npm test          # unit tests: config/token handling, redaction, chunking, waiters, feedback queue
 npm run typecheck
 npm run setup -- --check
 ```
 
-Layout: `src/index.ts` (tool definitions), `src/service.ts` (Discord logic over discord.js, REST/gateway), `src/config.ts` (token/config resolution + redaction), `setup.mjs` (human-only interactive setup), `test/` (node:test, no network, no token needed).
+Layout: `src/index.ts` (tool definitions), `src/service.ts` (Discord logic over discord.js, REST/gateway, slash-command registration/handling, answer delivery), `src/feedback.ts` (the persistent queue: lifecycle, caps, waiters — Discord-free and unit-tested), `src/config.ts` (token/config resolution + redaction), `setup.mjs` (human-only interactive setup), `test/` (node:test, no network, no token needed).
 
 To try it against a real bot, run setup, (re)load OpenCode, and ask for `discord_status` — then `discord_send_message` with something harmless. Interactive tools need a human in the channel to answer within `timeout_seconds`.
 
@@ -165,6 +200,10 @@ To try it against a real bot, run setup, (re)load OpenCode, and ask for `discord
 - **Replies ignored** — check `allowUserIds`: a non-listed user's messages and clicks never count as answers (by design).
 - **Bot silent in a channel** — the bot needs View Channel + Send Messages (+ Read Message History for reads/polls) *in that specific channel*, including category overwrites.
 - **Token leaked anywhere** — developer portal → your app → Bot → **Reset Token**, then `npm run setup` again. Never commit `token.txt` (it's gitignored, and lives outside the repo anyway).
+- **Slash commands don't show up in Discord** — they register per-guild on OpenCode load (check the `[simple-communicate]` log lines for registration counts/failures), so `/reload` OpenCode and wait a few seconds. With `slashCommandScope: "global"` propagation can take up to ~1 hour. The bot must be a member of that server, and *you* need permission to use apps/commands in the channel. Also check `slashCommandsEnabled` isn't off and `discord_status` reports `slashCommandsEnabled: true`.
+- **`/ask` says only allow-listed users…** — by design when `allowUserIds` is set: add your ID (or set `pingUserId` via setup, which allow-lists you).
+- **The queue refuses new items ("already has 100 pending")** — ask the AI to drain it (`discord_list_feedback` → `discord_answer_feedback`/`discord_resolve_feedback`), or close stale items with `/feedback-done` / `/feedback-dismiss`.
+- **Answers to private `/ask`s fail to DM** — the submitter has DMs from server members closed. The item stays `in_progress`; have them open DMs (or re-submit without `private:true`), then retry `discord_answer_feedback`.
 
 ## Uninstall / revoke
 
