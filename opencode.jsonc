@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Dogfood config: opening OpenCode in this repo loads the plugin from ./ .
+  // For your own projects, copy the snippet from the README instead.
+  // NOTE: never put a token in this file — the bot token lives outside the
+  // workspace (see `npm run setup`), where the AI never receives it.
+  "plugins": [
+    {
+      "package": "./",
+      "options": {}
+    }
+  ]
+}

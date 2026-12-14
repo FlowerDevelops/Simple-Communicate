@@ -1,0 +1,36 @@
+{
+  "name": "simple-communicate",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that lets an AI talk to people over a Discord bot — without ever seeing the bot token.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "setup.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "setup": "node setup.mjs",
+    "test": "node --test test/config.test.mjs test/service.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "opencode",
+    "plugin",
+    "discord",
+    "bot",
+    "ai"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "^2.5.1",
+    "discord.js": "^14.28.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.12.2",
+    "typescript": "^5.9.3"
+  }
+}
