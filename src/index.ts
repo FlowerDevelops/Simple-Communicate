@@ -727,6 +727,29 @@ export default Plugin.define({
             context,
           ),
       },
+      {
+        name: "create_private_channel",
+        description:
+          "Create (or reuse) a PRIVATE text channel with a name you choose — e.g. '<project>-ai-comms' for session/project-scoped comms. @everyone gets no access; only the bot and the owner's allow-listed user(s) can view/post. Idempotent by name within the guild. Returns the channel ID — pass it as channel_id to keep this session's messages/updates/questions there. (Complements the automatic per-session #ai-<session> channels.)",
+        input: schema(
+          {
+            name: str("Channel name you want (e.g. 'mccr-ai-comms'). Lowercased by Discord; spaces become hyphens."),
+            guild_id: str("Optional guild ID. Omit to use the default channel's guild (or the bot's first guild)."),
+            topic: str("Optional channel topic."),
+          },
+          ["name"],
+        ),
+        execute: async (input: AnyRecord, context) =>
+          run(
+            () =>
+              service.ensurePrivateChannel({
+                name: String(input.name ?? ""),
+                guildId: input.guild_id ? String(input.guild_id) : undefined,
+                topic: input.topic ? String(input.topic) : undefined,
+              }),
+            context,
+          ),
+      },
     ]
 
     await ctx.tool.transform((editor) => {

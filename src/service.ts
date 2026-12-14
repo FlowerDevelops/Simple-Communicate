@@ -2037,6 +2037,63 @@ export class DiscordCommunicateService {
     const thread = await threads.create({ name, autoArchiveDuration: archive as 60 | 1440 | 4320 | 10080, type: ChannelType.PublicThread })
     return { id: thread.id, name: thread.name, url: (thread as ThreadChannel).url }
   }
+
+  /**
+   * Creates (or reuses) a PRIVATE text channel with an AI-chosen name.
+   * @everyone gets no access; only the bot and the configured allow-listed
+   * users can view/post. Complements the automatic per-session channels:
+   * use this when the AI wants a named, project-scoped private channel
+   * (e.g. "<project>-ai-comms"). Idempotent by name within the guild.
+   */
+  async ensurePrivateChannel(input: {
+    name: string
+    guildId?: string
+    topic?: string
+  }): Promise<{ id: string; name: string; created: boolean; url?: string; guildId: string }> {
+    const client = await this.connect()
+    let guild: Guild | null = null
+    if (input.guildId) {
+      guild = await client.guilds.fetch(input.guildId).catch(() => null)
+      if (!guild) throw new Error(`Guild ${input.guildId} not found (is the bot a member?).`)
+    } else if (this.config.defaultChannelId) {
+      const channel = await client.channels.fetch(this.config.defaultChannelId).catch(() => null)
+      guild = (channel as { guild?: Guild } | null)?.guild ?? null
+    }
+    guild ??= client.guilds.cache.first() ?? null
+    if (!guild) throw new Error("No guild available to create a private channel in (is the bot a member of any server?).")
+
+    const name = input.name.trim().toLowerCase().replace(/\s+/g, "-").slice(0, 100)
+    if (!name) throw new Error("Channel name must not be empty.")
+
+    const fetched = await guild.channels.fetch().catch(() => null)
+    const existing = fetched?.find(
+      (c) => c !== null && c.type === ChannelType.GuildText && c.name.toLowerCase() === name,
+    ) as TextChannel | undefined
+    if (existing) {
+      return { id: existing.id, name: existing.name, created: false, url: existing.url, guildId: guild.id }
+    }
+
+    const allowIds = [...new Set([client.user?.id, ...this.config.allowUserIds].filter((v): v is string => Boolean(v)))]
+    const allowFlags = [
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.SendMessages,
+      PermissionFlagsBits.ReadMessageHistory,
+      PermissionFlagsBits.ManageMessages,
+      PermissionFlagsBits.EmbedLinks,
+      PermissionFlagsBits.AttachFiles,
+      PermissionFlagsBits.AddReactions,
+    ]
+    const created = await guild.channels.create({
+      name,
+      type: ChannelType.GuildText,
+      topic: input.topic,
+      permissionOverwrites: [
+        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+        ...allowIds.map((id) => ({ id, allow: allowFlags })),
+      ],
+    })
+    return { id: created.id, name: created.name, created: true, url: (created as TextChannel).url, guildId: guild.id }
+  }
 }
 
 export { redactSecrets }
